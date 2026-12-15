@@ -1,9 +1,9 @@
-# [내부 시험] webhook 상주 배치 — 호스트 nohup 프로세스를 대체한다.
+# webhook 상주 배치 — 호스트 nohup 프로세스를 대체한다.
 #
-# ★배치 형태 = Deployment (DaemonSet 아님).
+# 배치 형태 = Deployment (DaemonSet 아님).
 #   webhook 은 노드에 종속되지 않는다. 장치도 hostPath 도 쓰지 않고 API 서버가
 #   Service 로 호출한다. DaemonSet 은 "노드마다 하나"가 필요할 때 쓰는 것이라 맞지 않는다.
-#   ★replicas=2 + maxUnavailable=0 : 파드 교체 중 구멍을 없앤다. 단일 노드라 노드 장애에는
+#   replicas=2 + maxUnavailable=0 : 파드 교체 중 구멍을 없앤다. 단일 노드라 노드 장애에는
 #   무의미하지만, 이 구성이 막는 것은 노드 장애가 아니라 **롤링 업데이트·재시작 구간**이다.
 #   failurePolicy=Ignore 이므로 그 구간에 뜨는 파드는 패치 없이 통과한다(조용히).
 apiVersion: v1
@@ -39,7 +39,7 @@ spec:
       labels: {app: kraken-webhook}
     spec:
       serviceAccountName: kraken-webhook
-      # ★control-plane 에도 뜰 수 있어야 한다(단일 노드 = control-plane).
+      # control-plane 에도 뜰 수 있어야 한다(단일 노드 = control-plane).
       tolerations:
         - {key: node-role.kubernetes.io/control-plane, operator: Exists, effect: NoSchedule}
       containers:
@@ -53,7 +53,7 @@ spec:
             - {name: KRAKEN_WH_PORT, value: "8443"}
           ports:
             - {name: https, containerPort: 8443}
-          # ★"Running" 이 "동작한다" 를 뜻하지 않는다 — /healthz 로 실제 응답을 본다.
+          # "Running" 이 "동작한다" 를 뜻하지 않는다 — /healthz 로 실제 응답을 본다.
           readinessProbe:
             httpGet: {path: /healthz, port: 8443, scheme: HTTPS}
             initialDelaySeconds: 2

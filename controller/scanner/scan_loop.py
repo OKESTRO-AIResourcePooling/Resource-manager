@@ -1,14 +1,14 @@
 #!/usr/bin/env python3
-"""[내부 시험 2부] Deep Scanner 관측 분류를 ③ 게이트 배치에 잇는 스캐너.
+"""Deep Scanner 관측 분류를 ③ 게이트 배치에 잇는 스캐너.
 
 tracer 가 테넌트 디렉터리에 남기는 trace.<pid>.txt 를 주기 폴링하고, **표본 충분성
 게이트**를 통과한 것만 분류해 같은 자리에 `obs_class` 로 쓴다. Go 와이어러
 (bless_feeder.go)가 `class`(선언)와 나란히 이 파일을 읽는다.
 
-★기본 꺼짐. 이 프로세스를 띄우지 않으면 `obs_class` 가 생기지 않고, 와이어러는
+기본 꺼짐. 이 프로세스를 띄우지 않으면 `obs_class` 가 생기지 않고, 와이어러는
   선언만 보는 기존 동작 그대로다.
 
-게이트 (내부 시험 1-A 실측 유도 — 임의 상수 아님):
+게이트 (실측 유도 — 임의 상수 아님):
   경과 >= GATE_S 초 AND 누적 커널 >= GATE_KERNELS 개.
   · GATE_S 3.0 — 하네스 5종 중 가장 늦은 안정 시점(decode). decode 는 표본 부족이
     아니라 **실제 국면 전이**(머리의 prefill)라 커널을 더 모아도 해결되지 않는다.
@@ -61,7 +61,7 @@ def trace_stats(path):
 
 
 def newest_trace(d):
-    """워크로드 프로세스의 트레이스 = 가장 큰 파일 (내부 시험 3-3: LD_PRELOAD 가
+    """워크로드 프로세스의 트레이스 = 가장 큰 파일 (시험: LD_PRELOAD 가
     컨테이너의 모든 프로세스에 걸려 bash/cat 것은 0 B 로 남는다)."""
     best, bt = None, -1
     for p in glob.glob(os.path.join(d, "trace.*.txt")):

@@ -1,7 +1,7 @@
-"""urgent 선점 배선 — policy → libbless 소켓 발신 (내부 시험, G5).
+"""urgent 선점 배선 — policy → libbless 소켓 발신 (G5).
 
 libbless 의 선점 로직(priority_queue_gate, libbless.cpp:811-856)은 완비되어
-있으나 발신자가 없었다 (내부 시험 §2.2). 이 모듈이 controller 측 발신 경로다.
+있으나 발신자가 없었다. 이 모듈이 controller 측 발신 경로다.
 
 프로토콜 (libbless.cpp 소스 확인 — 추측 금지 규약):
   "priority_set <n>"  :701-708  n∈{0,1,2}, 0=URGENT 1=NORMAL 2=BACKGROUND.
@@ -17,18 +17,18 @@ libbless 의 선점 로직(priority_queue_gate, libbless.cpp:811-856)은 완비�
     (URGENT 인 프로세스는 urgent_pending 을 무시 — gate :818 분기)
   · 게이트 순서 (:876-896): priority_queue_gate → reconf/pause → time gate.
     time gate 는 urgent 를 검사하지 않음 → urgent 라도 time_credit 소진이면
-    블록될 것으로 예상 (3-3 실측 대조 — report §5)
+    블록될 것으로 예상 (3-3 실측 대조)
 """
 import threading
 import time
 
-# libbless.cpp:701-708 등급 어휘 (scheduler.py 의 LOW/MED/HIGH 와 다름 — §결정문)
+# libbless.cpp:701-708 등급 어휘 (scheduler.py 의 LOW/MED/HIGH 와 다름)
 PRIORITY_CLASSES = {"URGENT": 0, "NORMAL": 1, "BACKGROUND": 2}
 
 
 class PriorityManager:
     def __init__(self, send_fn, sock_resolver):
-        """send_fn(sock_path, msg) — feeder 발신 경로 재사용 (내부 시험 §6).
+        """send_fn(sock_path, msg) — feeder 발신 경로 재사용.
         sock_resolver(tenant) -> sock_path | None — feeder 등록부 조회."""
         self._send = send_fn
         self._resolve = sock_resolver

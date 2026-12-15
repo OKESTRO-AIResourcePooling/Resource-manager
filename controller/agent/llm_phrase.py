@@ -1,13 +1,13 @@
 #!/usr/bin/env python3
-"""[내부 시험 3-B] 문장 생성 전용 LLM 래퍼 — 판정은 절대 여기 없다.
+"""문장 생성 전용 LLM 래퍼 — 판정은 절대 여기 없다.
 
 stdin 으로 규칙이 만든 권고(템플릿)를 받고, 같은 내용을 읽기 쉬운 한국어 한 문단으로
 다시 쓴 것만 stdout 에 낸다. **수치·조치·등급을 바꾸지 않는다.**
 
-제약(지시서 3-B):
+제약:
   · GPU 미사용 — CUDA_VISIBLE_DEVICES="" 를 호출자가 주고, 여기서도 device="cpu" 고정.
     VRAM 을 잡으면 240 LSU 풀에서 빠지고 활용률 측정에 끼어든다
-  · bf16 CPU — fp32 대비 23.3s → 14.6s (내부 시험 3-B 실측, 판정 주기 15s 안)
+  · bf16 CPU — fp32 대비 23.3s → 14.6s (실측, 판정 주기 15s 안)
   · temperature 0 — do_sample=False(그리디). 같은 입력에 같은 문장
   · 코어 고정은 호출자(taskset)가 한다
   · 실패는 비정상 종료로 알린다 — 호출자가 템플릿 폴백으로 간다
@@ -30,7 +30,7 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--model", required=True)
     ap.add_argument("--threads", type=int, default=4)
-    ap.add_argument("--max-new", type=int, default=120)   # [내부 시험] 생성 시간 ≤ 판정 주기
+    ap.add_argument("--max-new", type=int, default=120)   # 생성 시간 ≤ 판정 주기
     a = ap.parse_args()
 
     text = sys.stdin.read().strip()

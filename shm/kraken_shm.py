@@ -12,7 +12,7 @@ import os
 import subprocess
 
 MAX_TENANTS = 8
-SHM_MAGIC   = 0x50525332  # "PRS2" — 레이아웃 v2 (내부 시험)
+SHM_MAGIC   = 0x50525332  # "PRS2" — 레이아웃 v2
 SHM_MAGIC_V1 = 0x5052534D  # "PRSM" — 구 레이아웃 감지용
 SHM_LAYOUT_VERSION = 2
 TENANT_ID_LEN = 48
@@ -43,7 +43,7 @@ class TenantState(ctypes.Structure):
     ]                                          # total: 56
 
 
-# TenantAlloc: 64 bytes (v2 — 내부 시험 tenant_id 16→48)
+# TenantAlloc: 64 bytes (v2 — tenant_id 16→48)
 class TenantAlloc(ctypes.Structure):
     _fields_ = [
         ("virtual_sm",      ctypes.c_int32),   # +0  (4)
@@ -165,7 +165,7 @@ def open_shm(group_id: str) -> tuple["KrakenSharedState", mmap.mmap]:
         if found == SHM_MAGIC_V1:
             raise RuntimeError(
                 f"SHM {path} 는 구 레이아웃(v1, magic=PRSM) — 새 코드는 v2 "
-                f"(tenant_id 48B, 내부 시험) 필요. 구 SHM 제거/재생성 후 재시도. "
+                f"(tenant_id 48B) 필요. 구 SHM 제거/재생성 후 재시도. "
                 f"조용한 오독 방지를 위해 연결 거부.")
         raise RuntimeError(
             f"SHM {path} magic 불일치: 0x{found:08X} (기대 0x{SHM_MAGIC:08X})")

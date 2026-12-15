@@ -1,18 +1,18 @@
-"""[내부 시험 4부] libbless stderr 신호 수집 — K8s 로그 API 경유.
+"""libbless stderr 신호 수집 — K8s 로그 API 경유.
 
-★왜 필요한가 (내부 시험 §3-A). libbless 는 통계를 두 곳에 낸다:
+왜 필요한가. libbless 는 통계를 두 곳에 낸다:
     feed.log  → total/kernels, gate_*, qmd_*      (컨트롤러가 읽을 수 있음)
     stderr    → mem/ctx/queue/syscall/sm + time_stats 의 avg_kernel·time_credit
   stderr 은 워크로드 **컨테이너 안**이라 지금까지 읽을 방법이 없었다. 그런데
   컨테이너 런타임이 stderr 을 잡으므로 **K8s 로그 API로 읽으면 libbless 를
-  고치지 않고 확보된다.** (libbless 는 내부 시험 이후 무수정 계보 — 유지한다.)
+  고치지 않고 확보된다.** (libbless 는 이후 무수정 계보 — 유지한다.)
 
 경로:
   ① 소켓에 통계 명령 발화 (mem_stats/ctx_stats/... — libbless 가 stderr 에 1줄 출력)
-  ② watcher 가 선기록한 <sockDir>/<devID>/podref 로 파드를 찾는다 (내부 시험 4-B)
+  ② watcher 가 선기록한 <sockDir>/<devID>/podref 로 파드를 찾는다
   ③ GET /api/v1/namespaces/<ns>/pods/<name>/log?container=..&tailLines=N 파싱
 
-★한계 (숨기지 않는다):
+한계 (숨기지 않는다):
   - **주기 관측용이다. 고빈도 계측용이 아니다.** 매 호출이 API 왕복 + 로그 tail 이라
     비용이 feed.log 읽기와 자릿수가 다르다
   - 로그 회전(kubelet containerLogMaxSize)에 걸리면 오래된 줄이 사라진다.
@@ -39,7 +39,7 @@ _WARNED = set()
 
 
 def _warn(key, msg):
-    """[내부 시험 T-5] 조용한 폴백 금지 — 같은 사유는 1회만."""
+    """조용한 폴백 금지 — 같은 사유는 1회만."""
     if key not in _WARNED:
         _WARNED.add(key)
         print(f"[scanner][경고] {msg}", flush=True)
@@ -48,7 +48,7 @@ def _warn(key, msg):
 # libbless stderr 한 줄 → (kind, {k: v})
 #   형식은 libbless.cpp 의 fprintf 그대로. 값은 전부 `k=v` 공백 구분.
 _LINE = re.compile(r"^\[libbless\]\s+(\w+):\s+(.*)$")
-# ★time_stats 만 형식이 다르다 — `kind:` 접두 없이 바로 k=v 가 온다
+# time_stats 만 형식이 다르다 — `kind:` 접두 없이 바로 k=v 가 온다
 #   ("[libbless] mode=1 time_credit=... avg_kernel=..."). libbless.cpp:1023 확인.
 #   형식을 맞추려 libbless 를 고치지 않는다(무수정 계보) — 파서가 흡수한다.
 _BARE = re.compile(r"^\[libbless\]\s+(mode=.*)$")
@@ -94,7 +94,7 @@ def read_podref(sock_dir, dev_id):
 class StderrSignals:
     """소켓 발화 + 파드 로그 파싱. 기본 꺼짐(opt-in)."""
 
-    # libbless 가 stderr 에만 내는 통계 명령 (내부 시험 §3-A 인벤토리)
+    # libbless 가 stderr 에만 내는 통계 명령 (인벤토리)
     STDERR_ONLY = ("mem_stats", "ctx_stats", "queue_stats", "sm_stats")
     # time_stats 는 feed.log 에도 나가지만 stderr 줄에만 avg_kernel·time_credit 이 있다
     BOTH = ("time_stats",)
@@ -166,13 +166,13 @@ class StderrSignals:
     # ---- 4-C: EMA vs 누적평균 ----
     @staticmethod
     def kernel_size_signal(stderr_stats, feed_total_us, feed_kernels):
-        """[내부 시험 4-C] 커널 크기 분포의 **대용 신호**.
+        """커널 크기 분포의 **대용 신호**.
 
         avg_kernel(EMA, stderr) 과 total/kernels(누적 평균, feed.log)의 비.
           > 1  최근 커널이 전체 평균보다 크다
           < 1  최근이 더 작다
-        ★완전한 분포가 아니다. 분산이 아니라 '최근 대 전체'의 이동만 본다.
-          libbless 에 분포 정보가 전무하다는 사실(내부 시험 §3-B)은 그대로다.
+        완전한 분포가 아니다. 분산이 아니라 '최근 대 전체'의 이동만 본다.
+          libbless 에 분포 정보가 전무하다는 사실은 그대로다.
         """
         st = stderr_stats or {}
         ema = st.get("time", {}).get("avg_kernel") if "time" in st \

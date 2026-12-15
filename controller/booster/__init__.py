@@ -1,2 +1,2 @@
-"""controller.booster — Turnaround Booster 본체 (내부 시험)."""
+"""controller.booster — Turnaround Booster 본체."""
 from .booster import Booster, POLL_BASELINE_S

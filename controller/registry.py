@@ -24,10 +24,10 @@ class Registry:
 
         encoded = tenant_id.encode()
         if len(encoded) >= TENANT_ID_LEN:
-            # 조용한 절단 금지 (내부 시험 O-2): 초과는 명시적 거부
+            # 조용한 절단 금지: 초과는 명시적 거부
             raise ValueError(
                 f"tenant_id {tenant_id!r} 길이 {len(encoded)}B ≥ 필드 폭 "
-                f"{TENANT_ID_LEN}B — 등록 거부 (절단 금지, 내부 시험)")
+                f"{TENANT_ID_LEN}B — 등록 거부 (절단 금지)")
         # 1. 동일 tenant_id 슬롯 우선 탐색
         idx = -1
         for i in range(MAX_TENANTS):

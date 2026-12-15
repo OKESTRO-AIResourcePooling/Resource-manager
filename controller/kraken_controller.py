@@ -38,7 +38,7 @@ from registry   import Registry
 from allocator  import Allocator
 from overcommit import OvercommitManager
 from scheduler  import Scheduler
-import loop_api   # [내부 시험] 폐루프 배선 (feeder/lifecycle 라우트)
+import loop_api   # 폐루프 배선 (feeder/lifecycle 라우트)
 
 # ── 전역 상태 ─────────────────────────────────────────────────────────────────
 _shm     = None
@@ -65,7 +65,7 @@ class Handler(BaseHTTPRequestHandler):
 
     def _send_text(self, text: str, status: int = 200,
                    ctype: str = "text/plain; version=0.0.4; charset=utf-8"):
-        # [내부 시험 2부] Prometheus text exposition 용
+        # Prometheus text exposition 용
         body = text.encode()
         self.send_response(status)
         self.send_header("Content-Type", ctype)
@@ -78,9 +78,9 @@ class Handler(BaseHTTPRequestHandler):
         return json.loads(self.rfile.read(length)) if length else {}
 
     def do_GET(self):
-        # [내부 시험] 폐루프 라우트 위임 ([내부 시험] /priority/, [내부 시험] /booster/ 추가)
+        # 폐루프 라우트 위임 (/priority/, /booster/ 추가)
         if self.path.startswith(("/feeder/", "/lifecycle/", "/events/", "/priority/",
-                                 "/booster/", "/scanner/")):   # [내부 시험]
+                                 "/booster/", "/scanner/")):
             return loop_api.handle_get(self, self.path)
         if self.path == "/status":
             shm = _shm
@@ -100,12 +100,12 @@ class Handler(BaseHTTPRequestHandler):
         elif self.path == "/stats":
             self._send_json({"stats": _scheduler.get_stats()})
         elif self.path.split("?")[0].rstrip("/") == "/capacity":
-            # [내부 시험] A-2 규격: 가용 용량 조회. shim(:8091) 흡수 — 팟 내 catalog(factor)
+            # A-2 규격: 가용 용량 조회. shim(:8091) 흡수 — 팟 내 catalog(factor)
             # + physical(shm) + feeder(slices) 조합. K8s allocatable 대신 factor로 광고 산출.
             self._send_json(_capacity_response())
         elif self.path.split("?")[0].rstrip("/") == "/metrics":
-            # [내부 시험 2부] A-4·v1.3 38장 실서빙 — /capacity 와 같은 소스.
-            # 내부 시험까지 이 경로는 404 였고 kraken_* 는 미가동 스텁 전용이었다.
+            # A-4·v1.3 38장 실서빙 — /capacity 와 같은 소스.
+            # 시험까지 이 경로는 404 였고 kraken_* 는 미가동 스텁 전용이었다.
             self._send_text(_metrics_response())
         else:
             self._send_json({"error": "not found"}, 404)
@@ -113,11 +113,11 @@ class Handler(BaseHTTPRequestHandler):
     def do_POST(self):
         body = self._read_json()
 
-        # [내부 시험] 폐루프 라우트 위임 ([내부 시험] /priority,/urgent, [내부 시험]
+        # 폐루프 라우트 위임 (/priority,/urgent, 
         # /booster 추가 — 기존 /policy/priority(shm write, deprecated)와 별개)
         if self.path.startswith(("/feeder/", "/lifecycle/", "/events/", "/subscribe",
                                  "/priority", "/urgent", "/booster/",
-                                 "/scanner/")):   # [내부 시험]
+                                 "/scanner/")):
             return loop_api.handle_post(self, self.path, body)
 
         if self.path == "/register":
@@ -163,10 +163,10 @@ class Handler(BaseHTTPRequestHandler):
         elif self.path == "/policy/weights":
             weights = body.get("weights", [])
             _scheduler.set_weights(weights)
-            # [내부 시험 T-3] weight 를 feeder 까지 배선한다.
-            #   내부 시험 N-1: SHM policy.weights 에는 기록됐으나 게이트를 움직이는
+            # weight 를 feeder 까지 배선한다.
+            #   시험: SHM policy.weights 에는 기록됐으나 게이트를 움직이는
             #   feeder 가 그 값을 보지 않아 weight 2:1/4:1 에서도 처리량 비가 1.00 이었다.
-            #   ★SHM 판독 책임은 여기(controller)에 둔다 — feeder 는 순수 분배기로 남긴다.
+            #   SHM 판독 책임은 여기(controller)에 둔다 — feeder 는 순수 분배기로 남긴다.
             wmap, unmapped = {}, 0
             try:
                 shm = _scheduler.shm
@@ -178,7 +178,7 @@ class Handler(BaseHTTPRequestHandler):
                         unmapped += 1
                 loop_api._feeder.set_weights(wmap)
             except Exception as e:
-                # [내부 시험 T-5] 조용한 폴백 금지
+                # 조용한 폴백 금지
                 print(f"[controller][경고] weight→feeder 배선 실패 err={e!r} "
                       f"→ feeder 는 LSU 비례만 적용한다(weight 무시).", flush=True)
             if unmapped:
@@ -217,19 +217,19 @@ class Handler(BaseHTTPRequestHandler):
             self._send_json({"error": "not found"}, 404)
 
 
-# ── [내부 시험] A-2 가용 용량 (shim :8091 흡수) ─────────────────────────────────
+# ── A-2 가용 용량 (shim :8091 흡수) ─────────────────────────────────
 _CATALOG_PATH = os.environ.get("KRAKEN_CATALOG", "/etc/kraken/catalog.json")
-_CAT_WARNED = False   # [내부 시험 T-5] 폴백 경고 1회만
+_CAT_WARNED = False   # 폴백 경고 1회만
 _FEEDER_WARNED = False
 _NODE_WARNED = False
 
 
 def _node_name():
-    """[내부 시험 T-5] 노드명 폴백 고지.
+    """노드명 폴백 고지.
     KRAKEN_NODE 미설정 시 개발 노드명으로 폴백한다 — 다른 노드에 배포하면
-    /capacity 가 잘못된 노드를 가리키는데 아무 신호가 없다(내부 시험 E-3 하드코딩 10건).
+    /capacity 가 잘못된 노드를 가리키는데 아무 신호가 없다(하드코딩 10건).
     """
-    # [내부 시험] KRAKEN_NODE_NAME(fieldRef, 내부 시험 2-B 5)도 본다 — DS 가 이미
+    # KRAKEN_NODE_NAME(fieldRef, 5)도 본다 — DS 가 이미
     # 넣어주는 값이라 폴백 경고 없이 어느 노드서든 맞는 이름이 나온다.
     v = os.environ.get("KRAKEN_NODE") or os.environ.get("KRAKEN_NODE_NAME")
     if v:
@@ -252,8 +252,8 @@ def _capacity_response():
         if devs:
             phys_lsu = max(d["lsu"] for d in devs)
     except Exception as e:
-        # [내부 시험 T-5] 조용한 폴백 금지 — 무엇을 못 읽었고 무엇으로 대체했는지 남긴다.
-        #   내부 시험 N-2: controller 에 catalog 가 미마운트인데 아무 경고 없이 178/1.0 으로
+        # 조용한 폴백 금지 — 무엇을 못 읽었고 무엇으로 대체했는지 남긴다.
+        #   시험: controller 에 catalog 가 미마운트인데 아무 경고 없이 178/1.0 으로
         #   폴백해, allocatable(214)과 /capacity(178)가 어긋난 것을 아무도 몰랐다.
         global _CAT_WARNED
         if not _CAT_WARNED:
@@ -265,7 +265,7 @@ def _capacity_response():
     try:
         tenants = loop_api._feeder.status().get("tenants", {})
     except Exception as e:
-        # [내부 시험 T-5] 조용한 폴백 금지 — 이게 비면 allocated_lsu·slices 가 0 으로
+        # 조용한 폴백 금지 — 이게 비면 allocated_lsu·slices 가 0 으로
         #   보고되어 "아무도 안 쓰는 중"처럼 보인다. 실제 배치와 어긋난다.
         global _FEEDER_WARNED
         if not _FEEDER_WARNED:
@@ -278,12 +278,12 @@ def _capacity_response():
     ratio = round(allocated / phys_lsu, 3) if phys_lsu else 0.0
     shm = _shm
     mem_cap_mb = getattr(shm, "physical_mem_mb", 97887)
-    # [내부 시험 2-B] mem_mb — Allocate 의 sliceSpec() 과 같은 식으로 파생:
+    # mem_mb — Allocate 의 sliceSpec() 과 같은 식으로 파생:
     #   virtualMemMB = MemoryMB × units ÷ advertised (정수 나눗셈, plugin.go:253).
     #   units = round(ratio × physical). 실주입값(BLESS_MEM_QUOTA_MB)과 같은 산식.
-    # [내부 시험 4부] time_ratio=적용값(기존 의미 유지) 옆에 contract_time_ratio=
+    # time_ratio=적용값(기존 의미 유지) 옆에 contract_time_ratio=
     #   계약값(등록 시점 몫). ④·적응형이 내린 값과 계약을 구분해 내보낸다 —
-    #   고착값이 계약처럼 외부 스케줄링 계층·외부 모니터링 계층에 나가던 것(내부 시험 0-B)의 노출 분리.
+    #   고착값이 계약처럼 외부 스케줄링 계층·외부 모니터링 계층에 나가던 것의 노출 분리.
     #   36장 규격 갱신 제안 대상(신설 필드).
     slices = [{"tenant": k, "compute_pct": round(v.get("ratio", 0) * 100, 1),
                "time_ratio": round(v.get("ratio", 0), 3),
@@ -302,7 +302,7 @@ def _capacity_response():
                          "allocation_ratio": ratio, "lsu_measured": measured},
             "memory": {"capacity_mb": getattr(shm, "physical_mem_mb", 97887),
                        "quota_divisor": "advertised_lsu",
-                       # [내부 시험 1-C] LSU당 메모리(MB) = capacity ÷ advertised.
+                       # LSU당 메모리(MB) = capacity ÷ advertised.
                        #   스케줄러가 `모델 VRAM ÷ 이 값`으로 최소 LSU 를 스스로
                        #   계산한다(소형 요청 하한 — 추정치를 규격에 박지 않고
                        #   산식 입력을 낸다). 배율이 바뀌면 자동으로 따라간다.
@@ -311,7 +311,7 @@ def _capacity_response():
             "slices": slices,
             "interference_hint": {"current_sigma_pct": ratio, "no_interference_below": 1.00,
                                   "interference_above": 1.40,
-                                  "note": "100~140%는 victim 무게 의존 전이(내부 시험). 경량 저지연 victim ~130%까지 안전"},
+                                  "note": "100~140%는 victim 무게 의존 전이. 경량 저지연 victim ~130%까지 안전"},
         }],
         "npu": {"available_cores": _npu_available(),
                 "request_rule": {"allowed_blocks": [1, 2, 4, 8], "alignment": "power_of_two_contiguous"},
@@ -319,11 +319,11 @@ def _capacity_response():
     }
 
 
-# ── [내부 시험 2부] /metrics — Prometheus text exposition ──────────────────────
+# ── /metrics — Prometheus text exposition ──────────────────────
 # 이름·라벨은 A-4(docs/interface/A4_orchestro_metrics_events.md)·v1.3 38장·
 # 스텁(integration_demo/orchestro_stub/kraken_exporter.py)을 승계한다. 새로 짓지 않는다.
 #
-# 내보내지 않는 것 (T-5: 없는 값을 0 으로 채우지 않는다):
+# 내보내지 않는 것 (없는 값을 0 으로 채우지 않는다):
 #   - kraken_slice_retention_ratio — ④(closed_loop) 미가동 시 값이 없다. ④는 독립
 #     CLI 라 controller 로 값이 오지 않는다(배선 자체가 없음). 부재로 둔다.
 #   - kraken_remote_* — RemotePool CR 이 없거나 조회 실패면 부재로 둔다.
@@ -337,7 +337,7 @@ def _prom_escape(v):
 
 
 def _slice_extra(tenant_id):
-    """<sockDir>/<devID>/{class,podref} — watcher 선기록(내부 시험 R-1·내부 시험 4-B).
+    """<sockDir>/<devID>/{class,podref} — watcher 선기록.
 
     controller 는 파드명을 모른다(feeder 는 devID 만 앎). watcher 가 hostPath 에
     남긴 podref("<ns>/<name>/<container>")를 읽어 pod 라벨을 채운다. 없으면 뺀다.
@@ -363,7 +363,7 @@ _NPU_CACHE = {"t": 0.0, "v": None}
 
 
 def _npu_available():
-    """[내부 시험] npu 가용 코어 — 하드코딩 8(내부 시험 지적)을 노드 allocatable
+    """npu 가용 코어 — 하드코딩 8(지적)을 노드 allocatable
     (plugin 동적 광고와 같은 소스)로 대체. 조회 실패 시 None — 지어내지 않는다.
     10s 캐시(플러그인 광고 갱신 주기 대비 충분히 짧고, /capacity 폴링 부하 차단)."""
     import ssl
@@ -392,7 +392,7 @@ def _npu_available():
 
 
 def _remote_pools():
-    """RemotePool CR 목록 — SA 토큰으로 API 직독(스텁의 kubectl 대체, RBAC 내부 시험).
+    """RemotePool CR 목록 — SA 토큰으로 API 직독(스텁의 kubectl 대체, RBAC).
     실패·부재 시 None — 호출자는 kraken_remote_* 를 내보내지 않는다."""
     import ssl
     import urllib.request
@@ -427,7 +427,7 @@ def _metrics_response():
     ratio = c["allocation_ratio"]
     hint = d["interference_hint"]
     # zone 판정 주체 = 이 exporter. 임계는 /capacity interference_hint 와 동일 상수
-    # (내부 시험: <1.00 무간섭 / 1.00~1.40 전이 / >=1.40 간섭). 스텁 render() 승계.
+    # (<1.00 무간섭 / 1.00~1.40 전이 / >=1.40 간섭). 스텁 render() 승계.
     zone = 2 if ratio >= hint["interference_above"] else (
         1 if ratio >= hint["no_interference_below"] else 0)
 
@@ -448,7 +448,7 @@ def _metrics_response():
     fam("kraken_node_allocation_ratio", "총 할당률(=Σpct, 간섭 축)",
         ["kraken_node_allocation_ratio{%s} %s" % (L, ratio)])
     fam("kraken_node_interference_zone",
-        "0=무간섭(<100%) 1=전이 2=간섭(>=140%) — 임계는 interference_hint(내부 시험) 동일",
+        "0=무간섭(<100%) 1=전이 2=간섭(>=140%) — 임계는 interference_hint 동일",
         ["kraken_node_interference_zone{%s} %s" % (L, zone)])
     fam("kraken_node_npu_cores_available", "NPU 가용 코어(/capacity npu 와 동일 소스)",
         ['kraken_node_npu_cores_available{node="%s"} %s'
@@ -465,26 +465,26 @@ def _metrics_response():
         pct_s.append("kraken_slice_compute_pct{%s} %s" % (SL, s["compute_pct"]))
         mem_s.append("kraken_slice_mem_mb{%s} %s" % (SL, s["mem_mb"]))
         tr_s.append("kraken_slice_time_ratio{%s} %s" % (SL, s["time_ratio"]))
-        # [내부 시험 4부] 계약값 — time_ratio(적용값)의 기존 의미는 그대로 두고
+        # 계약값 — time_ratio(적용값)의 기존 의미는 그대로 두고
         # 새 계열로 분리(38장 갱신 제안). 이름은 kraken_slice_* 규칙 승계.
         if "contract_time_ratio" in s:
             ctr_s.append("kraken_slice_contract_time_ratio{%s} %s"
                          % (SL, s["contract_time_ratio"]))
         armed_s.append("kraken_slice_armed{%s} %s" % (SL, 1 if s["armed"] else 0))
         # mode 값 = feeder 의 슬라이스 실상태(armed/released). 38장의 relaxed|strict|off
-        # 는 슬라이스 단위 실체가 없어 쓰지 않는다(지시서 2-C·report §4 — 38장 갱신 제안).
+        # 는 슬라이스 단위 실체가 없어 쓰지 않는다(38장 갱신 제안).
         mode_s.append('kraken_slice_control_mode{%s,mode="%s"} 1'
                       % (SL, "armed" if s["armed"] else "released"))
     fam("kraken_slice_compute_pct", "슬라이스 연산 몫(%)", pct_s)
     fam("kraken_slice_mem_mb", "슬라이스 메모리 쿼터(MB, sliceSpec 동일 산식)", mem_s)
     fam("kraken_slice_time_ratio", "슬라이스 시간 몫 — 현재 적용값", tr_s)
     fam("kraken_slice_contract_time_ratio",
-        "슬라이스 시간 몫 — 계약값(등록 시점, 내부 시험)", ctr_s)
+        "슬라이스 시간 몫 — 계약값(등록 시점)", ctr_s)
     fam("kraken_slice_armed", "1=제어 걸림(armed) 0=풀림(released)", armed_s)
     fam("kraken_slice_control_mode", "슬라이스 제어 상태(mode=armed|released)", mode_s)
 
-    # [내부 시험 4-G] ④ 유지율 — loop_api RETENTION 저장소(④가 보고한 것만).
-    #   신호 없는 슬라이스는 계열 자체를 내지 않는다(0 채움 금지 — 내부 시험 규칙).
+    # ④ 유지율 — loop_api RETENTION 저장소(④가 보고한 것만).
+    #   신호 없는 슬라이스는 계열 자체를 내지 않는다(0 채움 금지 — 규칙).
     #   stale(>10s)은 버린다: 죽은 ④의 마지막 값이 신선한 척 나가면 안 된다.
     ret_s = []
     try:
@@ -575,7 +575,7 @@ def main():
     if not args.no_mps:
         _allocator.setup_mps()
 
-    # [내부 시험] 폐루프 모듈 초기화 (상주 피더 스레드 포함)
+    # 폐루프 모듈 초기화 (상주 피더 스레드 포함)
     loop_api.init()
 
     # 백그라운드 idle 감지
@@ -588,7 +588,7 @@ def main():
     def shutdown(sig, frame):
         print("\n[controller] 종료 중...")
         stop_event.set()
-        loop_api.stop()   # [내부 시험]
+        loop_api.stop()
         if not args.no_mps:
             _allocator.stop_mps()
         sys.exit(0)

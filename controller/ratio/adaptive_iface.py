@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""내부 시험 Phase 3 — 적응형 루프 연결 인터페이스 (조회 데모, 폐루프 제어 아님).
+"""시험 Phase 3 — 적응형 루프 연결 인터페이스 (조회 데모, 폐루프 제어 아님).
 
 경로: phase_online 이벤트(transition) → co-located 테넌트 라벨 조합 키 →
 adaptive_map.json 조회 → 권고 {sm_split, time_control, expected_oc}.

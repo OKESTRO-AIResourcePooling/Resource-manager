@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
 # KETI(우리) 프로덕션 컴포넌트 — 대체 대상 아님.
-# [내부 시험] integration_demo/keti_bridge/ 에서 이리로 옮겼다. 데모 스텁이 아니라
+# integration_demo/keti_bridge/ 에서 이리로 옮겼다. 데모 스텁이 아니라
 #   제어 성립 조건을 지키는 상시 구성요소이며, 파드로 상주한다(호스트 nohup 아님).
 # A-3 규격: 파드 annotation(kraken.keti.re.kr/workload-class 등) → 컨테이너 env(KRAKEN_WORKLOAD_CLASS) 변환.
-# 외부 스케줄링 계층는 annotation만 달면 되고, env 주입은 KETI가 이 webhook으로 담당한다.
+# 외부 스케줄링 계층은 annotation만 달면 되고, env 주입은 KETI가 이 webhook으로 담당한다.
 #
 # 안전: 미지정 annotation은 아무것도 주입하지 않는다(기본값 발명 금지 — 제어계층의 대칭 기본이 그대로).
 import base64, json, os, ssl, time
@@ -12,11 +12,11 @@ from http.server import BaseHTTPRequestHandler, HTTPServer
 CERT = os.environ.get("KRAKEN_WH_CERT", "/etc/kraken-webhook/tls.crt")
 KEY = os.environ.get("KRAKEN_WH_KEY", "/etc/kraken-webhook/tls.key")
 ANN = "kraken.keti.re.kr/"
-# [내부 시험 4부] env 충돌 방어 — 파드가 자기 LD_PRELOAD/PYTHONPATH 를 쓰면
+# env 충돌 방어 — 파드가 자기 LD_PRELOAD/PYTHONPATH 를 쓰면
 #   device plugin Allocate 의 주입이 **통째로 밀린다**(파드 spec 이 이긴다, 실측).
 #   그러면 libbless 가 안 붙어 시간 몫 제어·메모리 쿼터·class 선언이 사라진다.
 #   Allocate 는 파드 env 를 **읽을 수 없지만** webhook 은 읽을 수 있다 → 여기서 잇는다.
-#   ★순서는 우리 것을 앞에 둔다 — 내부 시험 3부 실측 근거:
+#   순서는 우리 것을 앞에 둔다 — 시험 실측 근거:
 #     남의 .so 가 libcudart 를 직접 잡아 체인을 끊어도(o2) 우리가 앞이면 제어가 산다.
 #     우리가 뒤면(o4) libbless 는 적재되고 로그도 정상인데 후킹이 안 걸린다.
 LSU_RES = "keti.re.kr/lsu"
@@ -37,7 +37,7 @@ def wants_lsu(c):
 
 
 def env_patches(c, i):
-    """[내부 시험] 이미 설정된 LD_PRELOAD/PYTHONPATH 앞에 우리 값을 잇는다.
+    """이미 설정된 LD_PRELOAD/PYTHONPATH 앞에 우리 값을 잇는다.
 
     · 파드가 그 변수를 **안 쓰면** 아무것도 하지 않는다 — Allocate 가 넣으면 된다.
       (webhook 이 굳이 손대면 Allocate 의 기능 조합(tracer·빠른 종료)을 덮어쓴다)
@@ -74,7 +74,7 @@ def resolve_class(ann):
 def build_patch(pod):
     ann = (pod.get("metadata") or {}).get("annotations") or {}
     patches = []
-    # [내부 시험 4부] env 충돌 방어 — annotation 유무와 **무관하게** 먼저 처리한다.
+    # env 충돌 방어 — annotation 유무와 **무관하게** 먼저 처리한다.
     #   A-3 규격(annotation→env)은 선택 기능이지만 이쪽은 제어 성립 조건이다.
     for i, c in enumerate(pod.get("spec", {}).get("containers", [])):
         if wants_lsu(c):
@@ -86,7 +86,7 @@ def build_patch(pod):
     for i, c in enumerate(pod["spec"]["containers"]):
         envs = c.get("env")
         base = f"/spec/containers/{i}/env"
-        # 이미 KRAKEN_WORKLOAD_CLASS env가 있으면 건너뜀(외부 스케줄링 계층가 직접 세팅한 경우 존중)
+        # 이미 KRAKEN_WORKLOAD_CLASS env가 있으면 건너뜀(외부 스케줄링 계층이 직접 세팅한 경우 존중)
         if any(e.get("name") == "KRAKEN_WORKLOAD_CLASS" for e in (envs or [])):
             continue
         if envs is None:
@@ -99,7 +99,7 @@ def build_patch(pod):
     return patches
 
 
-# [내부 시험 2-C] 상태 확인 — "파드가 Running" 이 "webhook 이 동작한다" 를 뜻하지 않는다.
+# 상태 확인 — "파드가 Running" 이 "webhook 이 동작한다" 를 뜻하지 않는다.
 #   실제로 심사를 받고 패치를 냈는지 세어 /healthz 로 낸다. 기동 시각을 함께 내므로
 #   재시작 여부도 밖에서 보인다.
 _STAT = {"started": time.time(), "reviews": 0, "patched": 0, "errors": 0}

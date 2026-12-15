@@ -1,24 +1,24 @@
-"""비율 결정 엔진 v1 — LSU 요청 → (space_ratio, time_ratio) 분해 (내부 시험, G1).
+"""비율 결정 엔진 v1 — LSU 요청 → (space_ratio, time_ratio) 분해 (G1).
 
 역할: required_ratio r(= 요청 LSU / 디바이스 LSU capacity)과 외부 분류
 결과를 받아 s×t ≥ r 을 만족하는 (space_ratio, time_ratio)를 규칙 기반으로
 결정한다. v1 = 규칙 + residual 클리핑까지. v2(성능모델 스코어링)·v3(bandit)는
-내부 시험 report §4 설계 메모 참조 — 여기 구현하지 않음.
+시험 설계 메모 참조 — 여기 구현하지 않음.
 
 원칙 (수치 출처는 각 상수 주석 — 임의 상수 금지):
   · 분류는 항상 외부 입력. 엔진이 트레이스에서 재유도하지 않는다 —
-    b≥4 에서 decode 가 COMPUTE 로 반전(내부 시험 §3)하므로 분류 시점의
+    b≥4 에서 decode 가 COMPUTE 로 반전하므로 분류 시점의
     재분류 책임은 kernel_class/phase_online 쪽에 있다.
-  · 비대칭 축 (내부 시험): space 는 스폰 시점에만 결정 가능(CUDA exec affinity 는
-    런타임 재설정 불가 — 내부 시험 §4경로 규명), time 은 런타임 조정 가능
+  · 비대칭 축: space 는 스폰 시점에만 결정 가능(CUDA exec affinity 는
+    런타임 재설정 불가 — 시험 규명), time 은 런타임 조정 가능
     (time_add 소켓). 결과 구조체의 space_axis/time_axis 필드로 구분.
   · 적용 시 BLESS_LIMIT_PCT 를 항상 명시 설정 (bless_limit_pct() 헬퍼) —
-    미설정이면 libbless.cpp:468 의 암묵 50% 캡으로 떨어진다 (내부 시험 §2.3).
+    미설정이면 libbless.cpp:468 의 암묵 50% 캡으로 떨어진다.
 """
 
 import math
 
-# 후보 이산화 격자 — v1 잠정값 (내부 시험 스펙 §참고: SM 12개 단위 등
+# 후보 이산화 격자 — v1 잠정값 (시험 스펙: SM 12개 단위 등
 # 디바이스 정합 이산화는 v2 논점). 0.1 단위 10개.
 GRID = [round(0.1 * k, 1) for k in range(1, 11)]
 
@@ -26,24 +26,24 @@ GRID = [round(0.1 * k, 1) for k in range(1, 11)]
 EPS = 1e-9
 
 # 축 선호 근거:
-#   COMPUTE_BOUND → 큰 s: 내부 시험 §2 — compute 워크로드 처리량이 SM 비율에
-#     선형 (SM 여유가 곧 처리량). 내부 시험 §2-3: prefill(COMPUTE) 우대 70/30 이
+#   COMPUTE_BOUND → 큰 s: 시험 — compute 워크로드 처리량이 SM 비율에
+#     선형 (SM 여유가 곧 처리량). 시험: prefill(COMPUTE) 우대 70/30 이
 #     50/50 대비 +1.7%p (OC 1.222 vs 1.205).
-#   MEMORY_BOUND → 작은 s: 내부 시험 §2 — memory-bound 는 SM 증가 이득 체감
+#   MEMORY_BOUND → 작은 s: 시험 — memory-bound 는 SM 증가 이득 체감
 #     (대역폭 병목). 남는 SM 을 compute 파트너에 양보하는 방향.
 #   MIXED/UNKNOWN/저신뢰 → 중립: √r (s=t 균형점 — s×t=r 곡선상 두 축을
 #     같은 비율로 쓰는 점. 선호 근거가 없을 때의 무편향 기본값).
 CLASS_COMPUTE = "COMPUTE_BOUND"
 CLASS_MEMORY = "MEMORY_BOUND"
 
-# 런치 실링 (내부 시험 §3): 절대 grant rate 가 ~180 launch/s 에 근접하면 시간
-# 분할이 0.5 로 포화. v1 은 검사하지 않음 — 자리만 예약 (스펙 §작업2).
-LAUNCH_CEILING_PER_S = 180   # 내부 시험 실측 근사치. v1 미사용 (warnings 자리)
+# 런치 실링: 절대 grant rate 가 ~180 launch/s 에 근접하면 시간
+# 분할이 0.5 로 포화. v1 은 검사하지 않음 — 자리만 예약 (스펙).
+LAUNCH_CEILING_PER_S = 180   # 시험 실측 근사치. v1 미사용 (warnings 자리)
 
 # BLESS_LIMIT_PCT 적용 규칙:
 #   libbless.cpp:469 의 getenv 가드는 0<v<100 만 유효 — 100 은 배제되어
-#   암묵 50% 로 폴백한다 (내부 시험 §2.3 코드 확인). full 은 99 로 매핑
-#   (내부 시험 실험 관례: run_gen.py min(pct,99)).
+#   암묵 50% 로 폴백한다 (코드 확인). full 은 99 로 매핑
+#   (시험 실험 관례: run_gen.py min(pct,99)).
 BLESS_PCT_MAX = 99
 BLESS_PCT_MIN = 1
 
@@ -63,16 +63,16 @@ def decide(required_ratio, workload_class, free_sm_ratio=1.0,
       feasible, space_ratio, time_ratio, effective_ratio(=s×t),
       space_axis("spawn-time"), time_axis("runtime-adjustable"),
       candidates_evaluated, rule_applied, provisional, reason,
-      warnings{launch_ceiling: None}   # 내부 시험 자리 예약, v1 미검사
+      warnings{launch_ceiling: None}   # 시험 자리 예약, v1 미검사
     """
     base = {
         "space_ratio": None, "time_ratio": None, "effective_ratio": None,
-        # 비대칭 축 (내부 시험): space=스폰 파라미터(재스폰 필요), time=런타임 조정
-        "space_axis": "spawn-time (BLESS_LIMIT_PCT — 런타임 재설정 불가, 내부 시험)",
-        "time_axis": "runtime-adjustable (time_add 소켓, 내부 시험)",
+        # 비대칭 축: space=스폰 파라미터(재스폰 필요), time=런타임 조정
+        "space_axis": "spawn-time (BLESS_LIMIT_PCT — 런타임 재설정 불가)",
+        "time_axis": "runtime-adjustable (time_add 소켓)",
         "candidates_evaluated": 0, "rule_applied": None,
         "provisional": bool(provisional), "reason": None,
-        "warnings": {"launch_ceiling": None},   # 내부 시험 ~180 launch/s — v1 미검사
+        "warnings": {"launch_ceiling": None},   # 시험 ~180 launch/s — v1 미검사
     }
 
     r = float(required_ratio)
@@ -116,11 +116,11 @@ def decide(required_ratio, workload_class, free_sm_ratio=1.0,
     elif workload_class == CLASS_COMPUTE:
         s_max = max(s for s, _ in cands)
         pref = [c for c in cands if abs(c[0] - s_max) <= EPS]
-        rule = "COMPUTE→큰 s (내부 시험 선형, 내부 시험 70/30 우대)"
+        rule = "COMPUTE→큰 s (선형, 70/30 우대)"
     else:
         s_min = min(s for s, _ in cands)
         pref = [c for c in cands if abs(c[0] - s_min) <= EPS]
-        rule = "MEMORY→작은 s (내부 시험 이득 체감)"
+        rule = "MEMORY→작은 s (이득 체감)"
 
     # 3) 동률 시 best-fit: 배치 후 잔여 (free_sm−s)×(free_time−t) 최소
     #    (온라인 bin-packing best-fit — 잔여 직사각형이 작을수록 다음 요청
@@ -152,7 +152,7 @@ def decide_for_device(lsu_request, device_name, catalog, workload_class,
     """catalog.json 엔트리에서 r 과 provisional 을 유도해 decide() 호출.
 
     catalog: lsu/catalog.json 파싱 dict. measured=false 디바이스(예: Warboy)는
-    provisional=True 를 결과에 전파 (스펙 §작업2 입력 규약).
+    provisional=True 를 결과에 전파 (스펙 입력 규약).
     """
     dev = catalog["devices"].get(device_name)
     if dev is None:
@@ -169,8 +169,8 @@ def decide_for_device(lsu_request, device_name, catalog, workload_class,
 def bless_limit_pct(space_ratio):
     """space_ratio → BLESS_LIMIT_PCT 값 (항상 명시 설정할 것).
 
-    미설정 시 libbless.cpp:468 암묵 50% 캡 (내부 시험 §2.3).
-    100 은 getenv 가드(0<v<100)에서 배제 → full 은 99 (내부 시험 관례).
+    미설정 시 libbless.cpp:468 암묵 50% 캡.
+    100 은 getenv 가드(0<v<100)에서 배제 → full 은 99.
     """
     pct = int(round(space_ratio * 100))
     return max(BLESS_PCT_MIN, min(BLESS_PCT_MAX, pct))

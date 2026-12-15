@@ -11,10 +11,10 @@
 #include <pthread.h>
 
 #define MAX_TENANTS     8
-#define SHM_MAGIC       0x50525332   // "PRS2" — 레이아웃 v2 (내부 시험: tenant_id 16→48)
+#define SHM_MAGIC       0x50525332   // "PRS2" — 레이아웃 v2 (tenant_id 16→48)
 #define SHM_MAGIC_V1    0x5052534D   // "PRSM" — 구 레이아웃 감지·명시적 거부용
 #define SHM_LAYOUT_VERSION 2
-#define TENANT_ID_LEN   48           // 현 최대 ID 17자("keti-gpu15-lsu178") ×2 이상 (내부 시험 §Phase1)
+#define TENANT_ID_LEN   48           // 현 최대 ID 17자("keti-gpu15-lsu178") ×2 이상
 #define SHM_PATH_FMT    "/kraken_%s"  // /dev/shm/kraken_{group_id}
 
 // ── Gate state ────────────────────────────────────────────────────────────────
@@ -53,7 +53,7 @@ typedef struct {
     int32_t  virtual_mem_mb;      // requested virtual memory (MB)
     int32_t  mps_pct;             // MPS % set at tenant launch
     float    weight;              // scheduling weight (priority)
-    char     tenant_id[TENANT_ID_LEN]; // human-readable ID — 등록 경로는 절단 금지·초과 시 에러 (내부 시험 O-2)
+    char     tenant_id[TENANT_ID_LEN]; // human-readable ID — 등록 경로는 절단 금지·초과 시 에러
 } TenantAlloc;
 
 // ── Scheduler policy (written by central scheduler, read by runtime) ──────────
@@ -69,7 +69,7 @@ typedef struct {
     uint32_t         magic;               // SHM_MAGIC
     int32_t          tenant_count;
     int32_t          physical_sm_total;   // GPU total SMs
-    int32_t          layout_version;      // SHM_LAYOUT_VERSION (was _pad1 — 오프셋 불변, 내부 시험)
+    int32_t          layout_version;      // SHM_LAYOUT_VERSION (was _pad1 — 오프셋 불변)
     int64_t          physical_mem_mb;     // GPU total memory (MB)
     int32_t          virtual_sm_total;    // Σ virtual_sm (active tenants) — controller writes
     int32_t          _pad2;               // alignment

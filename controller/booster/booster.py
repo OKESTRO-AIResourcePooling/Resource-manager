@@ -1,6 +1,6 @@
-"""Turnaround Booster 본체 — TERM 이벤트 구독 → 선제 해지 → 즉시 재할당 준비 (내부 시험, G4).
+"""Turnaround Booster 본체 — TERM 이벤트 구독 → 선제 해지 → 즉시 재할당 준비 (G4).
 
-트리거 결정문 (내부 시험 report §2):
+트리거 결정문:
   v1 트리거 = **신속 사후** (vram_release, HIGH) — 프로세스 소멸 직후 VRAM 해제
   신호로 폴링 대기 없이 즉시 해지. idle_hold(LOW)는 관측·감사만 (오탐 방어 정책
   = HIGH confidence 만 액션). 진짜 선제(종료 '전' 해지)는 periodicity 기반 ETA 의
@@ -10,7 +10,7 @@
   ① confidence HIGH 만 액션  ② 액션 전 생존 재확인 1회 (/proc/<pid> — grace
   대기 없음: 실측 근거 없는 상수 도입 금지 규약). pid 는 이벤트가 아니라
   **Booster 등록부**에서 얻는다 (vram_release 시점엔 프로세스 소멸 → 이벤트
-  pids=[] 가 정상, 내부 시험 이연 #2 — term_online 수정 불필요로 결정).
+  pids=[] 가 정상, 시험 이연 #2 — term_online 수정 불필요로 결정).
 
 파이프라인 (각 단계 타임스탬프 기록):
   t_detect(이벤트 수신/폴링 인지) → ① 생존 재확인 → ② feeder 정리(release+
@@ -39,15 +39,15 @@ def _pid_alive(pid):
 
 
 def _sock_alive(pattern):
-    """[내부 시험 2부] 소켓 **파일 존재**가 아니라 **연결 가능 여부**로 판정한다.
+    """소켓 **파일 존재**가 아니라 **연결 가능 여부**로 판정한다.
 
-    ★내부 시험 는 glob 만 봤다. 파드를 SIGKILL 로 죽이면 libbless 가 소켓을 지울
-      기회가 없어 파일이 그대로 남는다(내부 시험 1-C 실측: 잔재 소켓 연결 →
+    시험는 glob 만 봤다. 파드를 SIGKILL 로 죽이면 libbless 가 소켓을 지울
+      기회가 없어 파일이 그대로 남는다(시험 실측: 잔재 소켓 연결 →
       ECONNREFUSED(111), 그런데 glob 은 '살아있음'이라 답한다). 죽은 소켓을
       살아있다고 읽으면 Booster 는 **영영 회수하지 않는다**(반대 방향 오류라
       자원을 뺏지는 않지만, 감지가 무의미해진다).
-    device-plugin 의 `sockAlive()`(내부 시험)와 같은 판정을 파이썬으로 옮긴 것이다 —
-    그쪽은 이미 이 방어가 있었고 feeder 는 속지 않는다(내부 시험 1-C 확인).
+    device-plugin 의 `sockAlive()`와 같은 판정을 파이썬으로 옮긴 것이다 —
+    그쪽은 이미 이 방어가 있었고 feeder 는 속지 않는다.
     """
     for p in glob.glob(pattern):
         s = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)
@@ -63,15 +63,15 @@ def _sock_alive(pattern):
 
 
 def _alive(info):
-    """[내부 시험] 생존 신호. **하나라도 살아 있다고 하면 살아 있는 것으로 본다.**
+    """생존 신호. **하나라도 살아 있다고 하면 살아 있는 것으로 본다.**
 
     라이브 배선에서 pid 기반 재확인이 그대로는 못 쓴다:
       · Allocate 시점엔 워크로드 프로세스가 아직 없다 → pid 를 모른다
       · libbless 소켓명의 pid 는 **컨테이너 pid** 라 호스트 /proc 와 다르다
-      · MPS 하에서 nvidia-smi 가 보고하는 pid 는 **MPS 서버**다(내부 시험 §4)
+      · MPS 하에서 nvidia-smi 가 보고하는 pid 는 **MPS 서버**다
     그래서 pid 를 못 쓰는 자리에서는 **libbless 제어 소켓의 존재**를 생존 신호로
     쓴다. bless_feeder 가 이미 소켓 소멸을 해제 트리거로 쓰고 있어 검증된 신호다.
-    ★pid=0(미상)을 `/proc/0` 부재로 읽어 '죽었다'고 판정하면 **살아 있는 작업의
+    pid=0(미상)을 `/proc/0` 부재로 읽어 '죽었다'고 판정하면 **살아 있는 작업의
       자원을 회수한다.** 그래서 신호는 OR 이고, 신호가 하나도 없으면 죽었다고
       말하지 않는다(호출자가 armed 로 한 번 더 막는다).
     """
@@ -89,8 +89,8 @@ def _alive(info):
 
 class Booster:
     def __init__(self, feeder, ledger, decide_fn, subscriber_factory):
-        """feeder/ledger: 내부 시험 인스턴스 재사용. decide_fn: ratio.decide.
-        subscriber_factory(events_path, handler) -> EventSubscriber (내부 시험)."""
+        """feeder/ledger: 시험 인스턴스 재사용. decide_fn: ratio.decide.
+        subscriber_factory(events_path, handler) -> EventSubscriber."""
         self._feeder = feeder
         self._ledger = ledger
         self._decide = decide_fn
@@ -115,19 +115,19 @@ class Booster:
 
     # ---- 등록 ----
     def register_tenant(self, name, pid, gpu, alive_path=None):
-        """[내부 시험] alive_path = 생존 신호 glob(예: <sockdir>/<devID>/bless-*.sock).
+        """alive_path = 생존 신호 glob(예: <sockdir>/<devID>/bless-*.sock).
 
-        ★등록 즉시 회수 대상이 되지 않는다 — `armed=False` 로 들어가고, 생존
+        등록 즉시 회수 대상이 되지 않는다 — `armed=False` 로 들어가고, 생존
         신호가 **한 번이라도 관측된 뒤**에만 무장된다. Allocate 시점엔 워크로드가
         아직 뜨지 않아 신호가 없고, 그 상태를 '죽었다'로 읽으면 배정 직후의 작업을
         회수한다. class 선기록·podref 가 pending 대기열을 두는 것과 같은 이유다
-        (T-7 — 내부 시험 §5-4 에서 이 둘을 빠뜨려 사고가 났다).
+        (에서 이 둘을 빠뜨려 사고가 났다).
         """
         info = {"pid": int(pid or 0), "gpu": str(gpu),
                 "alive_path": alive_path, "armed": False,
                 "t_reg": round(time.time(), 6)}
         # 호출자가 **pid 를 알고** 등록하면 그 자리에서 무장한다 — 등록자가
-        # 대상을 특정했다는 뜻이므로 내부 시험 수동 등록 계약 그대로다.
+        # 대상을 특정했다는 뜻이므로 시험 수동 등록 계약 그대로다.
         # pid 를 모르는 자동 등록(Allocate, pid=0)만 생존 신호가 처음 보일
         # 때까지 무장을 미룬다 — 그 구간을 '죽었다'로 읽으면 배정 직후의
         # 작업을 회수한다.
@@ -139,9 +139,9 @@ class Booster:
                   alive_path=alive_path)
 
     def deregister_tenant(self, name):
-        """[내부 시험] 파드 종료 시 등록 해제. **devID 재사용 오염 방지** —
+        """파드 종료 시 등록 해제. **devID 재사용 오염 방지** —
         남겨두면 다음 파드가 같은 devID 를 받았을 때 이전 등록의 pid/alive_path 로
-        판정한다(내부 시험 가 bless 소켓에서 겪은 것과 같은 함정)."""
+        판정한다(가 bless 소켓에서 겪은 것과 같은 함정)."""
         with self._lock:
             existed = self._tenants.pop(name, None) is not None
         self._log("tenant_deregistered", tenant=name, existed=existed)
@@ -251,7 +251,7 @@ class Booster:
             return
         act = {"tenant": tenant, "trigger": trigger, "event_ts": event_ts,
                "t_detect": round(t_detect, 6)}
-        # ⓪ 무장 확인 — 생존 신호를 한 번도 못 본 테넌트는 회수하지 않는다 (내부 시험)
+        # ⓪ 무장 확인 — 생존 신호를 한 번도 못 본 테넌트는 회수하지 않는다
         if not info.get("armed"):
             act["aborted"] = "not_armed"
             self._log("action_aborted_not_armed", **act)

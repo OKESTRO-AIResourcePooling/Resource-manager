@@ -1,11 +1,11 @@
-"""residual 장부 v1 — Overcommit 하 (s,t) 배치 잔여 관리 (내부 시험 작업 3).
+"""residual 장부 v1 — Overcommit 하 (s,t) 배치 잔여 관리 (작업 3).
 
-채택 규칙 (내부 시험 스펙 §작업3 최소 규칙 제안을 채택 — 근거는 report §3):
+채택 규칙 (스펙 최소 규칙 제안을 채택 — 근거는):
   free_time = max(0, 1 − Σ time_ratio_i)
       · in-envelope 피더(Σbudget=TICK)와 일치 — 시간 축은 진짜 소모 자원
   free_sm   = 1 − max(s_i of 게이트 미보유(ungated) 테넌트) ; 전원 gated 면 1.0
       · 시간 게이트가 직렬화하는 한 gated 테넌트의 공간은 순간에 하나만
-        활성 → 공간 중첩 허용, 단순 차감하지 않음 (내부 시험 시간×SM 직교)
+        활성 → 공간 중첩 허용, 단순 차감하지 않음 (시간×SM 직교)
       · ungated 테넌트는 상시 공간 점유 — max 기준으로 보수적 예약
         (합산이 아닌 max: 스펙 제안 채택. Σ로 하면 gated 공존까지 과잉 차단)
   순간 공간 점유 보고치 = max(s_i of gated) — "동시 활성 게이트 보유 테넌트의
@@ -14,7 +14,7 @@
 
 회피 권고 처리 (v1): adaptive_map 이 회피(sm_split=None)를 권고해도 배치를
 거부하지 않는다 — warnings 에 기록 + 감사 로그 (거부 정책은 기관 협의
-사항, 내부 시험 안건).
+사항, 시험 안건).
 """
 import threading
 import time
@@ -45,14 +45,14 @@ class ResidualLedger:
 
     def place(self, name, space_ratio, time_ratio, gated=True,
               pair_recommendation=None):
-        """배치 기록. 회피 권고는 거부 아닌 warnings (v1 — 내부 시험 안건)."""
+        """배치 기록. 회피 권고는 거부 아닌 warnings (v1 — 안건)."""
         warnings = []
         if pair_recommendation is not None:
             rec = pair_recommendation.get("recommend") or {}
             if pair_recommendation.get("known") and rec.get("sm_split") is None:
                 warnings.append(
                     f"adaptive_map 회피 권고 조합({pair_recommendation.get('key')})"
-                    f" — v1 은 거부하지 않고 기록만 (내부 시험 협의 안건)")
+                    f" — v1 은 거부하지 않고 기록만 (협의 안건)")
         with self._lock:
             self._tenants[name] = {"s": float(space_ratio),
                                    "t": float(time_ratio),

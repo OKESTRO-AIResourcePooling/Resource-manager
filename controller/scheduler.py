@@ -27,9 +27,9 @@ class Scheduler:
     def set_priority(self, tenant_idx: int, priority: int):
         """priority: 0=LOW, 1=MED, 2=HIGH
 
-        [내부 시험 deprecated] 이 shm 필드는 runtime 소비처가 없고(내부 시험 §2.2),
+        이 shm 필드는 runtime 소비처가 없고,
         등급 어휘도 libbless(0=URGENT,1=NORMAL,2=BACKGROUND)와 상충한다.
-        정본 경로는 POST /priority (controller/priority.py — 소켓 발신,
+        원본 경로는 POST /priority (controller/priority.py — 소켓 발신,
         libbless priority_set). 기존 호환을 위해 write 는 유지만 한다.
         """
         self.shm.policy.priority[tenant_idx] = priority
