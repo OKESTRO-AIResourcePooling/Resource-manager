@@ -106,6 +106,13 @@ AI 반도체 컴퓨팅 자원분해 및 자원풀링 기술 개발 (No.RS-2025-0
 |---|---|
 | `kernel-scheduling` | 커널 · 요청 수준 실행 제어 |
 | `workload-profiler` | 워크로드 분류 · 페어링 판정 · 종료 감지 |
-| `pooling-device-plugin` | Kubernetes 자원 광고 · 배정 · 자동 배선 (비공개) |
-| `pooling-resource-deallocator` | 자원 반납 지연 측정 · 단축 (비공개) |
-| `pooling-resource-allocator` | 원격 자원 광고 · 점유 관리 · 회수 (비공개) |
+| `pooling-device-plugin` | Kubernetes 자원 광고 · 배정 · 자동 배선 |
+| `pooling-resource-deallocator` | 자원 반납 지연 측정 · 단축 |
+| `pooling-resource-allocator` | 원격 자원 광고 · 점유 관리 · 회수 |
+
+---
+
+## 라이선스
+
+- [Apache License 2.0](LICENSE)
+- 저작권: 한국전자기술연구원(KETI) — [NOTICE](NOTICE) 참고
