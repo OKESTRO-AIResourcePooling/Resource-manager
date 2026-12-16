@@ -1,16 +1,14 @@
-"""상태머신 + make-before-break 재스폰 오케스트레이션 (G2).
+"""상태 머신 + make-before-break 재스폰 오케스트레이션.
 
-시험 run_pipeline.py(출처 md5 05a44065)의 combined 모드 상태 전이
-(:111-197)를 controller 모듈로 이식. 로직 변경 최소화 — 원본 대비 diff 는
-시험 참조 (핵심: 스폰/드레인/게이트를 주입 콜백으로 추상화,
-자동 '정책 판단'은 없음 — 트리거는 수동 API 또는 구독 핸들러(Agent 영역 밖)).
+  - 스폰 / 드레인 / 게이트를 주입 콜백으로 추상화함
+  - 자동 정책 판단 기능은 없음 — 트리거는 수동 API 또는 구독 핸들러
 
-상태 전이 (실측 검증 경로):
+상태 전이:
   NORMAL --trigger--> GATED            (게이트 on + standby 스폰 시작)
-  GATED  --standby_ready--> HANDOFF    (구 테넌트 드레인 + 게이트 해제)
-  HANDOFF --done--> NORMAL_PRIME       (NORMAL' — 새 구성으로 정상)
-  GATED  --standby_fail/timeout--> FALLBACK_GATED  (게이트 유지 + 구 테넌트 유지)
-불법 전이는 IllegalTransition 예외 (전이표 밖 요청 거부).
+  GATED  --standby_ready--> HANDOFF    (기존 테넌트 드레인 + 게이트 해제)
+  HANDOFF --done--> NORMAL_PRIME       (NORMAL' — 새 구성으로 정상 동작)
+  GATED  --standby_fail/timeout--> FALLBACK_GATED  (게이트 유지 + 기존 테넌트 유지)
+허용되지 않은 전이는 IllegalTransition 예외 (전이표 밖 요청 거부).
 """
 import threading
 import time
@@ -21,8 +19,7 @@ HANDOFF = "HANDOFF"
 NORMAL_PRIME = "NORMAL'"
 FALLBACK_GATED = "FALLBACK_GATED"
 
-# 합법 전이표 — 시험 이벤트 시퀀스(go→gate_on→…→handoff→normal_prime,
-# respawn_failed/timeout→FALLBACK_GATED)에서 유도
+# 허용 전이표 (go → gate_on → … → handoff → normal_prime, respawn_failed/timeout → FALLBACK_GATED)
 LEGAL = {
     NORMAL:         {GATED},
     GATED:          {HANDOFF, FALLBACK_GATED},
@@ -56,18 +53,17 @@ class StateMachine:
 class SwapOrchestrator:
     """make-before-break 재스폰 (combined: respawn_start→step1→handoff).
 
-    인프라 주입 (controller 가 정책·워크로드에 비종속이도록):
+    인프라 주입 (controller 가 정책 · 워크로드에 독립적이도록):
       gate_on(old)/gate_off(old) : 시간 게이트 (보통 feeder.arm/set_ratios/release)
-      spawn_standby()->handle    : 새 구성 스폰 (BLESS_LIMIT_PCT 는 호출측이
-                                   ratio 엔진 decide()로 결정 — audit 에 rule 기록)
-      standby_ready(handle)->bool: 이음매 신호 (step1 마커 = 첫 정상 step)
-      standby_dead(handle)->bool : 조기 사망 감지 (폴백 트리거)
-      drain_old()                : 구 테넌트 드레인 (stop 파일)
+      spawn_standby()->handle    : 새 구성 스폰 (BLESS_LIMIT_PCT 는 호출측이 ratio 엔진 decide()로 결정 — audit 에 rule 기록)
+      standby_ready(handle)->bool: 전환 신호 (step1 마커 = 첫 정상 step)
+      standby_dead(handle)->bool : 조기 종료 감지 (폴백 트리거)
+      drain_old()                : 기존 테넌트 드레인 (stop 파일)
     """
 
     def __init__(self, sm, gate_on, gate_off, spawn_standby, standby_ready,
                  standby_dead, drain_old, ready_timeout_s=60.0):
-        # ready_timeout 60s: 시험 run_pipeline.py:178 deadline 동일
+        # ready_timeout 기본 60s
         self.sm = sm
         self.gate_on = gate_on
         self.gate_off = gate_off
@@ -79,7 +75,7 @@ class SwapOrchestrator:
         self.result = None
 
     def run(self, poll_s=0.05, decision_audit=None):
-        """1 사이클 실행. 시험 controller() 이식 — 반환: 최종 상태."""
+        """1 사이클 실행 — 반환: 최종 상태."""
         self.sm.to(GATED, detail="gate_on + standby 스폰",
                    decision=decision_audit)
         self.gate_on()
@@ -88,7 +84,7 @@ class SwapOrchestrator:
         deadline = t_spawn + self.ready_timeout_s
         while not self.standby_ready(handle):
             if self.standby_dead(handle):
-                # 폴백: 게이트 유지 + 구 테넌트 유지 (181-184)
+                # 폴백: 게이트 유지 + 기존 테넌트 유지
                 self.sm.to(FALLBACK_GATED, reason="standby 조기 종료")
                 self.result = {"final": FALLBACK_GATED,
                                "reason": "respawn_failed"}

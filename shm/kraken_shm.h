@@ -14,7 +14,7 @@
 #define SHM_MAGIC       0x50525332   // "PRS2" — 레이아웃 v2 (tenant_id 16→48)
 #define SHM_MAGIC_V1    0x5052534D   // "PRSM" — 구 레이아웃 감지·명시적 거부용
 #define SHM_LAYOUT_VERSION 2
-#define TENANT_ID_LEN   48           // 현 최대 ID 17자("keti-gpu15-lsu178") ×2 이상
+#define TENANT_ID_LEN   48           // 현재 최대 ID 길이의 2배 이상 확보
 #define SHM_PATH_FMT    "/kraken_%s"  // /dev/shm/kraken_{group_id}
 
 // ── Gate state ────────────────────────────────────────────────────────────────
@@ -53,7 +53,7 @@ typedef struct {
     int32_t  virtual_mem_mb;      // requested virtual memory (MB)
     int32_t  mps_pct;             // MPS % set at tenant launch
     float    weight;              // scheduling weight (priority)
-    char     tenant_id[TENANT_ID_LEN]; // human-readable ID — 등록 경로는 절단 금지·초과 시 에러
+    char     tenant_id[TENANT_ID_LEN]; // human-readable ID — 등록 시 길이 초과는 잘라 쓰지 않고 오류 처리
 } TenantAlloc;
 
 // ── Scheduler policy (written by central scheduler, read by runtime) ──────────

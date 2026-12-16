@@ -1,24 +1,20 @@
 #!/usr/bin/env python3
-"""Deep Scanner 관측 분류를 ③ 게이트 배치에 잇는 스캐너.
+"""Deep Scanner — 관측 기반 분류를 게이트 배치에 연결하는 스캐너.
 
-tracer 가 테넌트 디렉터리에 남기는 trace.<pid>.txt 를 주기 폴링하고, **표본 충분성
-게이트**를 통과한 것만 분류해 같은 자리에 `obs_class` 로 쓴다. Go 와이어러
-(bless_feeder.go)가 `class`(선언)와 나란히 이 파일을 읽는다.
+트레이서가 테넌트 디렉터리에 남기는 trace.<pid>.txt 를 주기적으로 조회하고, 표본 충분성 게이트를
+통과한 것만 분류해 같은 위치에 `obs_class` 로 기록함. device-plugin 자동 배선(bless_feeder.go)이
+`class`(선언)와 함께 이 파일을 읽음.
 
-기본 꺼짐. 이 프로세스를 띄우지 않으면 `obs_class` 가 생기지 않고, 와이어러는
-  선언만 보는 기존 동작 그대로다.
+기본 꺼짐. 이 프로세스를 실행하지 않으면 `obs_class` 가 생성되지 않고, 자동 배선은 선언만 사용함.
 
-게이트 (실측 유도 — 임의 상수 아님):
-  경과 >= GATE_S 초 AND 누적 커널 >= GATE_KERNELS 개.
-  · GATE_S 3.0 — 하네스 5종 중 가장 늦은 안정 시점(decode). decode 는 표본 부족이
-    아니라 **실제 국면 전이**(머리의 prefill)라 커널을 더 모아도 해결되지 않는다.
-    2.0s 까지 COMPUTE_BOUND 를 HIGH 로 낸다.
-  · GATE_KERNELS 180 — 관측된 오판의 최대 커널 수는 15, 정답에 닿은 최소 커널 수는
-    180(prefill). 알려진 오판을 전부 막으면서 알려진 정답을 하나도 버리지 않는 하한.
-  · 두 축이 다 필요하다: 커널만 쓰면 decode 기준(52,389)에서 prefill 이 37초를
-    기다리고, 시간만 쓰면 발사율이 낮은 워크로드가 커널 몇 개로 통과한다.
+게이트: 경과 >= GATE_S 초 AND 누적 커널 >= GATE_KERNELS 개
+  · GATE_S 3.0 — 측정 대상 워크로드 중 분류가 가장 늦게 안정된 시점(decode)
+    (decode 는 앞부분의 prefill 국면 때문에 커널 수를 늘려도 해결되지 않음)
+  · GATE_KERNELS 180 — 관측된 오판의 최대 커널 수(15)와 정답 최소 커널 수(180) 사이의 하한
+  · 두 축이 모두 필요함: 커널 수만 쓰면 발사율이 높은 워크로드 기준으로 대기가 길어지고,
+    시간만 쓰면 발사율이 낮은 워크로드가 적은 커널로 통과함
 
-게이트 통과 전에는 `obs_class` 를 쓰지 않는다 = 와이어러에게 UNKNOWN 과 같다.
+게이트 통과 전에는 `obs_class` 를 기록하지 않음 (자동 배선에는 UNKNOWN 과 같음).
 """
 import argparse
 import glob
@@ -39,7 +35,7 @@ except Exception:
 
 
 def trace_stats(path):
-    """(커널수, 경과초) — 전량 파싱 없이 첫/마지막 타임스탬프만 본다."""
+    """(커널 수, 경과 초) — 전체 파싱 없이 첫 / 마지막 타임스탬프만 확인."""
     n = 0
     t0 = None
     t1 = None
@@ -61,8 +57,8 @@ def trace_stats(path):
 
 
 def newest_trace(d):
-    """워크로드 프로세스의 트레이스 = 가장 큰 파일 (시험: LD_PRELOAD 가
-    컨테이너의 모든 프로세스에 걸려 bash/cat 것은 0 B 로 남는다)."""
+    """워크로드 프로세스의 트레이스 = 가장 큰 파일
+    (LD_PRELOAD 가 컨테이너의 모든 프로세스에 적용되어 bash / cat 등의 트레이스는 0 B 로 남음)."""
     best, bt = None, -1
     for p in glob.glob(os.path.join(d, "trace.*.txt")):
         try:
@@ -92,7 +88,7 @@ def scan_once(sockdir, log):
                 prev = {}
         n, el = trace_stats(tr)
         if el < GATE_S or n < GATE_KERNELS:
-            # [T-5] 조용히 넘어가지 않는다 — 왜 아직 안 나오는지 남긴다
+            # 아직 분류가 나오지 않은 이유를 기록함
             if prev.get("gate") != "waiting" or prev.get("n_kernels") != n:
                 json.dump({"gate": "waiting", "n_kernels": n,
                            "elapsed_s": round(el, 3),

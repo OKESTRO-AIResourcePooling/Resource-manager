@@ -24,7 +24,7 @@ class Registry:
 
         encoded = tenant_id.encode()
         if len(encoded) >= TENANT_ID_LEN:
-            # 조용한 절단 금지: 초과는 명시적 거부
+            # 길이 초과 ID 는 잘라 쓰지 않고 명시적으로 거부함
             raise ValueError(
                 f"tenant_id {tenant_id!r} 길이 {len(encoded)}B ≥ 필드 폭 "
                 f"{TENANT_ID_LEN}B — 등록 거부 (절단 금지)")

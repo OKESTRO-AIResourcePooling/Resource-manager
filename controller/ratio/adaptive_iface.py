@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
-"""시험 Phase 3 — 적응형 루프 연결 인터페이스 (조회 데모, 폐루프 제어 아님).
+"""적응형 루프 연결 인터페이스 (조회 기능, 폐루프 제어 아님).
 
-경로: phase_online 이벤트(transition) → co-located 테넌트 라벨 조합 키 →
+경로: phase_online 이벤트(transition) → 함께 배치된 테넌트 라벨 조합 키 →
 adaptive_map.json 조회 → 권고 {sm_split, time_control, expected_oc}.
-실제 재설정(MPS pct / time_add weight)은 Track 1-1 — 여기선 조회·출력까지만.
+실제 재설정(MPS pct / time_add weight)은 하지 않고 조회 · 출력까지만 수행함.
 """
 import json, os
 

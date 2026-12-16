@@ -1,16 +1,15 @@
 #!/usr/bin/env python3
-"""문장 생성 전용 LLM 래퍼 — 판정은 절대 여기 없다.
+"""문장 생성 전용 LLM 래퍼 — 판정 기능 없음.
 
-stdin 으로 규칙이 만든 권고(템플릿)를 받고, 같은 내용을 읽기 쉬운 한국어 한 문단으로
-다시 쓴 것만 stdout 에 낸다. **수치·조치·등급을 바꾸지 않는다.**
+stdin 으로 규칙 기반 권고(템플릿)를 받아, 같은 내용을 읽기 쉬운 한국어 한 문단으로 다시 써서 stdout 에 출력함.
+수치 · 조치 · 등급은 변경하지 않음.
 
 제약:
-  · GPU 미사용 — CUDA_VISIBLE_DEVICES="" 를 호출자가 주고, 여기서도 device="cpu" 고정.
-    VRAM 을 잡으면 240 LSU 풀에서 빠지고 활용률 측정에 끼어든다
-  · bf16 CPU — fp32 대비 23.3s → 14.6s (실측, 판정 주기 15s 안)
-  · temperature 0 — do_sample=False(그리디). 같은 입력에 같은 문장
-  · 코어 고정은 호출자(taskset)가 한다
-  · 실패는 비정상 종료로 알린다 — 호출자가 템플릿 폴백으로 간다
+  · GPU 사용 안 함 — 호출자가 CUDA_VISIBLE_DEVICES="" 를 지정하고 여기서도 device="cpu" 고정 (자원 풀에 영향 없음)
+  · bf16 CPU 추론 — 판정 주기(15s) 안에 생성 완료
+  · temperature 0 — do_sample=False (그리디). 같은 입력에 같은 문장
+  · 코어 고정은 호출자(taskset)가 담당
+  · 실패는 비정상 종료로 알림 — 호출자가 템플릿으로 폴백함
 """
 import argparse
 import os
@@ -47,7 +46,7 @@ def main():
         a.model, dtype=getattr(torch, os.environ.get("KRAKEN_LLM_DTYPE", "bfloat16")), device_map=None).to("cpu").eval()
 
     msgs = [{"role": "system", "content": SYS}, {"role": "user", "content": text}]
-    try:    # Qwen3 계열: 사고 모드 끔 — 판정은 규칙이 하므로 추론 토큰이 불필요하다
+    try:    # Qwen3 계열: 사고 모드 끔 — 판정은 규칙이 담당하므로 추론 토큰 불필요
         prompt = tok.apply_chat_template(msgs, tokenize=False,
                                          add_generation_prompt=True,
                                          enable_thinking=False)
@@ -63,7 +62,7 @@ def main():
     if not gen:
         print("빈 생성", file=sys.stderr)
         return 3
-    # 템플릿의 기계 판독부는 그대로 남기고 LLM 문장을 덧댄다 — 수치 근거를 잃지 않는다
+    # 템플릿의 기계 판독부는 그대로 두고 LLM 문장을 덧붙임 — 수치 근거 유지
     print(text + "\n  [요약] " + gen)
     return 0
 

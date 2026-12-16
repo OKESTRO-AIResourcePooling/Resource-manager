@@ -1,34 +1,33 @@
-"""urgent 선점 배선 — policy → libbless 소켓 발신 (G5).
+"""urgent 선점 배선 — 정책 → libbless 소켓 전송.
 
-libbless 의 선점 로직(priority_queue_gate, libbless.cpp:811-856)은 완비되어
-있으나 발신자가 없었다. 이 모듈이 controller 측 발신 경로다.
+libbless 의 선점 로직(priority_queue_gate)에 controller 측 전송 경로를 제공함.
 
-프로토콜 (libbless.cpp 소스 확인 — 추측 금지 규약):
-  "priority_set <n>"  :701-708  n∈{0,1,2}, 0=URGENT 1=NORMAL 2=BACKGROUND.
-                       응답 없음 (stderr 로그만) — fire-and-forget DGRAM
-  "urgent_request"    :710-714  urgent_pending=true + preempt_requested=true
-  "urgent_clear"      :716-720  둘 다 false
-  "queue_stats"       :722-727  stderr 덤프
+프로토콜:
+  "priority_set <n>"  n∈{0,1,2}, 0=URGENT 1=NORMAL 2=BACKGROUND
+                       응답 없음 (stderr 로그만) — 단방향 DGRAM
+  "urgent_request"    urgent_pending=true + preempt_requested=true
+  "urgent_clear"      둘 다 false
+  "queue_stats"       stderr 출력
 
-의미론 (소스 근거):
-  · urgent_request 는 **상태** — urgent_clear 까지 유지 (1회성 아님)
-  · 플래그·큐는 프로세스-로컬 → 교차 테넌트 선점은 controller 팬아웃으로 성립:
-    urgent(X) = X 에 priority_set 0 + X 를 제외한 전 테넌트에 urgent_request
-    (URGENT 인 프로세스는 urgent_pending 을 무시 — gate :818 분기)
-  · 게이트 순서 (:876-896): priority_queue_gate → reconf/pause → time gate.
-    time gate 는 urgent 를 검사하지 않음 → urgent 라도 time_credit 소진이면
-    블록될 것으로 예상 (3-3 실측 대조)
+동작:
+  · urgent_request 는 상태 — urgent_clear 까지 유지됨 (1회성 아님)
+  · 플래그 · 큐는 프로세스 단위이므로 테넌트 간 선점은 controller 가 여러 테넌트에 전송해 구현함:
+    urgent(X) = X 에 priority_set 0 + X 를 제외한 모든 테넌트에 urgent_request
+    (URGENT 프로세스는 urgent_pending 을 무시함)
+  · 게이트 순서: priority_queue_gate → reconf/pause → time gate
+    time gate 는 급함 등급에 한도 내 크레딧 대출을 허용함
 """
 import threading
 import time
 
-# libbless.cpp:701-708 등급 어휘 (scheduler.py 의 LOW/MED/HIGH 와 다름)
+# libbless 등급 어휘 (scheduler.py 의 LOW/MED/HIGH 와 다름)
 PRIORITY_CLASSES = {"URGENT": 0, "NORMAL": 1, "BACKGROUND": 2}
 
 
 class PriorityManager:
     def __init__(self, send_fn, sock_resolver):
-        """send_fn(sock_path, msg) — feeder 발신 경로 재사용.
+        """send_fn(sock_path, msg) — feeder 전송 경로 재사용.
+
         sock_resolver(tenant) -> sock_path | None — feeder 등록부 조회."""
         self._send = send_fn
         self._resolve = sock_resolver
@@ -60,10 +59,10 @@ class PriorityManager:
                   code=PRIORITY_CLASSES[klass])
 
     def urgent(self, tenant, others):
-        """urgent 선점: tenant 를 URGENT 승격 + others 전원에 urgent_request.
+        """urgent 선점: tenant 를 URGENT 로 승격하고 나머지 전원에 urgent_request 전송.
 
-        상태 의미론 — urgent_clear() 호출까지 유지 (libbless :710-720).
-        others 는 호출자(loop_api)가 feeder 등록부에서 tenant 제외 목록으로 공급.
+        urgent_clear() 호출까지 유지됨.
+        others 는 호출자(loop_api)가 feeder 등록부에서 tenant 를 제외한 목록으로 전달함.
         """
         self.set_priority(tenant, "URGENT")
         sent = []
@@ -79,7 +78,7 @@ class PriorityManager:
         return sent
 
     def urgent_clear(self):
-        """선점 해제 — urgent_request 를 보냈던 테넌트 전원에 urgent_clear."""
+        """선점 해제 — urgent_request 를 보낸 테넌트 전원에 urgent_clear 전송."""
         with self._lock:
             targets = sorted(self._pending_sent)
             holder = self._urgent_holder

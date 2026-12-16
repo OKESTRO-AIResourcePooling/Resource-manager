@@ -1,34 +1,28 @@
-"""페어 봉투 정책 — 이종 페어 완화 규약 opt-in.
+"""페어 봉투 정책 — 이종 페어 완화 규약 (선택 기능).
 
-배경: 현행 완전배분 규약(Σ(s×t)=1 → 페어에서 s=1, t=r 유일해)은
-이종 페어(COMPUTE×MEMORY)에서 양쪽 시간 게이트를 강제해 OC 0.722 로 순차 실행보다
-손해. 공격자(COMPUTE)만 게이트하고 피해자(MEMORY)의 시간 게이트를 해제하면
-OC 1.089 (+0.367 = 이득의 사실상 전부, C−U). 공간 절단은 성능 이득이 아니라
-(P−C = −0.030) 상한 강제 수단.
+배경:
+  - 완전 배분 규약(Σ(s×t)=1 → 페어에서 s=1, t=r)은 이종 페어(COMPUTE × MEMORY)에서
+    양쪽에 시간 게이트를 강제하므로 순차 실행보다 불리함
+  - 공격자(COMPUTE)만 게이트하고 피해자(MEMORY)의 시간 게이트를 해제하면 이득의 대부분을 얻음
+  - 공간 상한은 성능 이득 수단이 아니라 초과 점유를 막는 상한 수단임
 
-정책 3종 (기본값 strict — opt-in 아니면 기존 동작 무변경):
-  strict         : 현행 규약 그대로 — 각 테넌트 decide(r, cls, free_time=r)
-                   (페어 규약. 완전 배분에서 s=1, t=r 유일해)
-  relaxed_hetero : 이종 페어 한정 — COMPUTE: s=1.0·t=r(게이트), MEMORY: s=1.0·
-                   t=1.0(게이트 해제 = Σt>1 허용). 시험 C 팔.
-  capped_hetero  : relaxed + MEMORY 에 공간 상한 s=r 부여(초과 점유 구조적 차단,
-                   OC 비용 −0.03). MPS 필수 (O-3: 무-MPS 에서 s 는 무음 no-op).
-                   시험 P 팔.
+정책 3종 (기본값 strict — 지정하지 않으면 기존 동작):
+  strict         : 기존 규약 — 각 테넌트 decide(r, cls, free_time=r) (완전 배분에서 s=1, t=r)
+  relaxed_hetero : 이종 페어 한정 — COMPUTE: s=1.0 · t=r (게이트), MEMORY: s=1.0 · t=1.0 (게이트 해제, Σt > 1 허용)
+  capped_hetero  : relaxed + MEMORY 에 공간 상한 s=r 부여 (초과 점유 구조적 차단). MPS 필수
 
-가드 (전부 strict/relaxed 폴백 + 사유 기록 — 무리한 적용 금지):
+가드 (해당 시 strict / relaxed 로 폴백하고 사유 기록):
   · 2-tenant 가 아니면 → strict
-  · 분류가 {COMPUTE, MEMORY} 로 갈리지 않으면(동종/UNCERTAIN 포함) → strict
-  · confidence 가 HIGH 가 아닌 테넌트가 있으면 → strict (오분류 회피)
-  · capped_hetero 인데 mps_running 이 아니면 → relaxed_hetero 로 폴백 (O-3)
+  · 분류가 {COMPUTE, MEMORY} 로 나뉘지 않으면 (동종 / UNCERTAIN 포함) → strict
+  · confidence 가 HIGH 가 아닌 테넌트가 있으면 → strict (오분류 방지)
+  · capped_hetero 인데 MPS 가 동작 중이 아니면 → relaxed_hetero 로 폴백
 
-일반화 경계 (→ 개정): relaxed_hetero 는 **N-tenant 이종
-혼합**(C≥1 AND M≥1, 전원 {COMPUTE, MEMORY}, 전원 HIGH)으로 확장 — 공격자/피해자
-판정은 클래스 기반 멤버별(모든 COMPUTE=게이트 t=r, 모든 MEMORY=해제)이며 3자
-실측 2조합에서 성립: C2+M1(prefill+bert+decode) OC 0.503→1.021(+103%, 피해자
-decode 0.211→0.766, charged 는 두 공격자만 0.53/0.47), C1+M2(prefill+decode+
-densenet121) OC 0.540→1.325(+145%, 두 피해자 동시 해방 0.206→0.645/0.192→0.564).
-capped_hetero 는 3+ 미실측 — 3+ 요청 시 relaxed_hetero 로 폴백(사유 기록).
-MIXED/UNCERTAIN 포함·동종은 종전대로 strict.
+N-tenant 확장:
+  - relaxed_hetero 는 이종 혼합(C ≥ 1 AND M ≥ 1, 전원 {COMPUTE, MEMORY}, 전원 HIGH)으로 확장됨
+  - 판정은 클래스 기반 멤버별 (모든 COMPUTE = 게이트 t=r, 모든 MEMORY = 해제)
+  - 3-tenant 2개 조합(C2+M1, C1+M2)에서 효과 확인
+  - capped_hetero 는 3-tenant 이상 미검증 — 요청 시 relaxed_hetero 로 폴백 (사유 기록)
+  - MIXED / UNCERTAIN 포함 · 동종은 strict
 """
 
 from .engine import (CLASS_COMPUTE, CLASS_MEMORY, EPS, bless_limit_pct,
@@ -39,7 +33,7 @@ POLICIES = ("strict", "relaxed_hetero", "capped_hetero")
 
 
 def _strict_member(req):
-    """현행 페어 규약 1인분 — 시험 run_pair38.py 의 decide 호출 그대로."""
+    """기존 페어 규약 1인분 — decide 호출."""
     d = decide(req["r"], req["workload_class"], free_sm_ratio=1.0,
                free_time_ratio=req["r"],
                confidence=req.get("confidence", "HIGH"))
@@ -59,17 +53,16 @@ def decide_pair(requests, policy="strict", mps_running=False, self_pair_oc=None)
                   r = 계약 몫 (Σr ≤ 1 — 완전/부분 배분)
                   device_fill = 분류 v2 공간 지표 (선택 — 페어링 예측용)
       policy      POLICIES 중 하나 (기본 strict = 기존 동작)
-      mps_running 노드 MPS 데몬 상태 (capped_hetero 전제조건, O-3)
-      self_pair_oc M측 자기페어 실측 OC (선택 — 공간 경합 앵커, pair_predict 참조)
+      mps_running 노드 MPS 데몬 상태 (capped_hetero 전제 조건)
+      self_pair_oc M측 자기 페어 측정 OC (선택 — 공간 경합 앵커, pair_predict 참조)
 
     반환 dict:
       feasible, applied_policy(실제 적용된 정책), requested_policy,
       fallback_reason(폴백 시), warnings[], members{name: {space_ratio,
       time_ratio, limit_pct, gate, rule_applied}},
-      pairing_prediction — 보조 출력: 예상 조합 특성·OC 앵커·근거.
-        본 함수의 s/t/gate 결정에 일절 관여하지 않는다 (시험 결론 보호 —
-        이득 원천은 봉투 완화이며 예측은 배치·정책 선택의 입력일 뿐).
-        지표 부재 시 available=False (v1 단독 동작 = 기존 무변경).
+      pairing_prediction — 보조 출력: 예상 조합 특성 · OC 앵커 · 근거
+        s / t / gate 결정에는 관여하지 않음 (이득의 원천은 봉투 완화이며, 예측은 배치 · 정책 선택용 입력)
+        지표 부재 시 available=False (v1 단독 동작)
     """
     out = {"feasible": False, "requested_policy": policy,
            "applied_policy": None, "fallback_reason": None,
@@ -128,7 +121,7 @@ def decide_pair(requests, policy="strict", mps_running=False, self_pair_oc=None)
     # relaxed_hetero / capped_hetero — 이종 2-tenant 확정 상태
     for q in requests:
         if q["workload_class"] == CLASS_COMPUTE:
-            # 공격자: 시간 게이트가 곧 격리 (C: prefill 0.424 ≈ 계약)
+            # 공격자: 시간 게이트로 격리 (계약 몫에 맞춰 실행)
             out["members"][q["name"]] = {
                 "space_ratio": 1.0, "time_ratio": round(float(q["r"]), 6),
                 "limit_pct": bless_limit_pct(1.0), "gate": True,

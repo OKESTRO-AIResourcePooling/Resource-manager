@@ -1,49 +1,42 @@
 #!/usr/bin/env python3
-# KETI(우리) 프로덕션 컴포넌트 — 대체 대상 아님.
-# integration_demo/keti_bridge/ 에서 이리로 옮겼다. 데모 스텁이 아니라
-#   제어 성립 조건을 지키는 상시 구성요소이며, 파드로 상주한다(호스트 nohup 아님).
-# A-3 규격: 파드 annotation(kraken.keti.re.kr/workload-class 등) → 컨테이너 env(KRAKEN_WORKLOAD_CLASS) 변환.
-# 외부 스케줄링 계층은 annotation만 달면 되고, env 주입은 KETI가 이 webhook으로 담당한다.
-#
-# 안전: 미지정 annotation은 아무것도 주입하지 않는다(기본값 발명 금지 — 제어계층의 대칭 기본이 그대로).
+# 파드 입장(admission) 웹훅 — 상시 구성 요소, 파드로 상주함
+#   - annotation(kraken.keti.re.kr/workload-class 등) → 컨테이너 env(KRAKEN_WORKLOAD_CLASS) 변환 (A-3 규격)
+#   - 외부 스케줄링 계층은 annotation 만 지정하고, env 주입은 이 웹훅이 담당함
+#   - 안전: 지정되지 않은 annotation 은 아무것도 주입하지 않음 (기본값을 만들어 넣지 않음)
 import base64, json, os, ssl, time
 from http.server import BaseHTTPRequestHandler, HTTPServer
 
 CERT = os.environ.get("KRAKEN_WH_CERT", "/etc/kraken-webhook/tls.crt")
 KEY = os.environ.get("KRAKEN_WH_KEY", "/etc/kraken-webhook/tls.key")
 ANN = "kraken.keti.re.kr/"
-# env 충돌 방어 — 파드가 자기 LD_PRELOAD/PYTHONPATH 를 쓰면
-#   device plugin Allocate 의 주입이 **통째로 밀린다**(파드 spec 이 이긴다, 실측).
-#   그러면 libbless 가 안 붙어 시간 몫 제어·메모리 쿼터·class 선언이 사라진다.
-#   Allocate 는 파드 env 를 **읽을 수 없지만** webhook 은 읽을 수 있다 → 여기서 잇는다.
-#   순서는 우리 것을 앞에 둔다 — 시험 실측 근거:
-#     남의 .so 가 libcudart 를 직접 잡아 체인을 끊어도(o2) 우리가 앞이면 제어가 산다.
-#     우리가 뒤면(o4) libbless 는 적재되고 로그도 정상인데 후킹이 안 걸린다.
+# env 충돌 방지 — 파드가 자체 LD_PRELOAD / PYTHONPATH 를 지정하면 device plugin Allocate 의 주입이
+#   파드 spec 에 의해 덮어써져, libbless 가 적재되지 않고 시간 몫 제어 · 메모리 쿼터 · class 선언이 사라짐
+#   Allocate 는 파드 env 를 읽을 수 없지만 웹훅은 읽을 수 있으므로 여기서 결합함
+#   순서: 플랫폼 값을 앞에 둠 — 다른 라이브러리가 libcudart 를 직접 잡아도 앞에 있으면 후킹이 유지됨
 LSU_RES = "keti.re.kr/lsu"
 PREPEND = {
     "LD_PRELOAD": os.environ.get("KRAKEN_WH_PRELOAD",
                                  "/var/lib/kraken/lib/libbless.so"),
-    # sitecustomize 는 BLESS_FAST_TEARDOWN=1 일 때만 동작하므로, 빠른 종료가
-    # 꺼져 있어도 이 경로를 앞에 붙이는 것은 무해하다(찾을 파일이 없거나 무동작).
+    # sitecustomize 는 BLESS_FAST_TEARDOWN=1 일 때만 동작하므로, 빠른 해지가 꺼져 있어도
+    #   이 경로를 앞에 붙이는 것은 무해함
     "PYTHONPATH": os.environ.get("KRAKEN_WH_PYPATH", "/var/lib/kraken/py"),
 }
 
 
 def wants_lsu(c):
-    """LSU 를 요청하는 컨테이너만 대상 — 나머지는 우리 제어와 무관하다."""
+    """LSU 를 요청하는 컨테이너만 대상."""
     lim = ((c.get("resources") or {}).get("limits") or {})
     req = ((c.get("resources") or {}).get("requests") or {})
     return LSU_RES in lim or LSU_RES in req
 
 
 def env_patches(c, i):
-    """이미 설정된 LD_PRELOAD/PYTHONPATH 앞에 우리 값을 잇는다.
+    """이미 설정된 LD_PRELOAD / PYTHONPATH 앞에 플랫폼 값을 결합함.
 
-    · 파드가 그 변수를 **안 쓰면** 아무것도 하지 않는다 — Allocate 가 넣으면 된다.
-      (webhook 이 굳이 손대면 Allocate 의 기능 조합(tracer·빠른 종료)을 덮어쓴다)
-    · 이미 우리 값이 들어 있으면 중복해 붙이지 않는다(재적용 안전).
-    · valueFrom 으로 온 값은 문자열이 아니므로 건드리지 않는다 — 조용히 틀리게
-      바꾸느니 그대로 두고 5부 탐지가 잡게 한다.
+    · 파드가 해당 변수를 쓰지 않으면 변경하지 않음 — Allocate 가 주입함
+      (웹훅이 설정하면 Allocate 의 기능 조합(tracer · 빠른 해지)을 덮어쓰게 됨)
+    · 이미 플랫폼 값이 들어 있으면 중복 추가하지 않음 (재적용 안전)
+    · valueFrom 으로 지정된 값은 문자열이 아니므로 변경하지 않음 (제어 적용 여부 탐지로 확인)
     """
     out = []
     for j, e in enumerate(c.get("env") or []):
@@ -58,12 +51,12 @@ def env_patches(c, i):
                     "path": f"/spec/containers/{i}/env/{j}/value",
                     "value": f"{ours}:{cur}"})
     return out
-# A-3 pipeline-stage → workload-class 매핑 (class 명시 없을 때만)
+# A-3 pipeline-stage → workload-class 매핑 (class 를 명시하지 않은 경우만)
 STAGE_MAP = {"prefill": "compute", "decode": "memory"}
 
 
 def resolve_class(ann):
-    """A-3 규격 그대로. class 명시 우선, 없으면 stage 매핑, 둘 다 없으면 None(무주입)."""
+    """A-3 규격. class 명시 우선, 없으면 stage 매핑, 둘 다 없으면 None(주입 안 함)."""
     c = ann.get(ANN + "workload-class")
     if c in ("compute", "memory"):
         return c
@@ -74,19 +67,19 @@ def resolve_class(ann):
 def build_patch(pod):
     ann = (pod.get("metadata") or {}).get("annotations") or {}
     patches = []
-    # env 충돌 방어 — annotation 유무와 **무관하게** 먼저 처리한다.
-    #   A-3 규격(annotation→env)은 선택 기능이지만 이쪽은 제어 성립 조건이다.
+    # env 충돌 방지 — annotation 유무와 무관하게 먼저 처리함
+    #   (A-3 annotation → env 변환은 선택 기능이지만 이 처리는 제어 적용의 전제 조건임)
     for i, c in enumerate(pod.get("spec", {}).get("containers", [])):
         if wants_lsu(c):
             patches.extend(env_patches(c, i))
     wclass = resolve_class(ann)
     if wclass is None:
-        return patches                 # 미지정 → class 무주입(안전 기본값 유지)
+        return patches                 # 미지정 → class 주입 안 함 (안전 기본값)
     prio = ann.get(ANN + "priority")
     for i, c in enumerate(pod["spec"]["containers"]):
         envs = c.get("env")
         base = f"/spec/containers/{i}/env"
-        # 이미 KRAKEN_WORKLOAD_CLASS env가 있으면 건너뜀(외부 스케줄링 계층이 직접 세팅한 경우 존중)
+        # KRAKEN_WORKLOAD_CLASS env 가 이미 있으면 건너뜀 (외부 스케줄링 계층이 직접 설정한 경우 유지)
         if any(e.get("name") == "KRAKEN_WORKLOAD_CLASS" for e in (envs or [])):
             continue
         if envs is None:
@@ -99,9 +92,7 @@ def build_patch(pod):
     return patches
 
 
-# 상태 확인 — "파드가 Running" 이 "webhook 이 동작한다" 를 뜻하지 않는다.
-#   실제로 심사를 받고 패치를 냈는지 세어 /healthz 로 낸다. 기동 시각을 함께 내므로
-#   재시작 여부도 밖에서 보인다.
+# 상태 확인 — 실제 심사 · 패치 횟수와 기동 시각을 /healthz 로 노출함 (재시작 여부도 확인 가능)
 _STAT = {"started": time.time(), "reviews": 0, "patched": 0, "errors": 0}
 
 
@@ -139,7 +130,7 @@ class H(BaseHTTPRequestHandler):
                 _STAT["patched"] += 1
         except Exception:
             _STAT["errors"] += 1
-            pass                        # 어떤 오류든 allowed=True 무패치(파드 생성 막지 않음)
+            pass                        # 오류 시 allowed=True, 패치 없음 (파드 생성을 막지 않음)
         out = json.dumps({"apiVersion": "admission.k8s.io/v1", "kind": "AdmissionReview",
                           "response": resp}).encode()
         self.send_response(200); self.send_header("Content-Type", "application/json")

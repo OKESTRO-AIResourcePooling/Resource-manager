@@ -2,35 +2,30 @@
 """폐루프 간섭 제어 데몬 (관측 → 판단 → 조절).
 
 설계 원칙:
-  - 평상시 = 제어 없음(aggressor release = off 거동, 처리량 손실 0).
-  - victim p95 지연이 baseline×k_intervene 를 넘을 때만 aggressor 를 단계적으로 조인다.
-  - work-conserving: 조이는 것은 aggressor 크레딧 스로틀이나, "간섭 감지 시에만" 조이므로
-    victim 이 slack 을 소비 → GPU 유휴 없음(WC-in-effect). NONE 에선 aggressor 무제한.
-  - 히스테리시스: k_intervene(조임) > k_release(풂), 해제는 release_hold 초 안정 후에만 → 진동 방지.
-  - 안전 기본값: victim 관측 부재/stale → 보수적 단계로 하강(WC 유지).
+  - 평상시에는 제어하지 않음 (aggressor 해제 상태, 처리량 손실 없음)
+  - victim p95 지연이 baseline × k_intervene 를 넘을 때만 aggressor 를 단계적으로 제한함
+  - work-conserving: 간섭 감지 시에만 aggressor 크레딧을 제한하므로 victim 이 남는 자원을 사용함 (GPU 유휴 없음)
+  - 히스테리시스: k_intervene(제한) > k_release(해제), 해제는 release_hold 초 동안 안정된 뒤에만 수행 (진동 방지)
+  - 안전 기본값: victim 관측이 없거나 오래된 경우 보수적 단계로 낮춤 (WC 유지)
 
-센서: SYNC/obs_<name>.json (worker KRAKEN_OBS=1 리포터, 롤링 p95). 파일 기반(네트워킹 불요).
-액추에이터: controller :8090 /feeder/{arm,release,ratios} (런타임 가변, 10ms 틱 반영).
-  Go 오토-와이어러(bless_feeder.go)는 델타 트리거(LSU/조합 변경 시에만) → 안정 파드셋에선 충돌 없음.
+센서: SYNC/obs_<name>.json (워크로드 KRAKEN_OBS=1 리포터, 롤링 p95). 파일 기반
+액추에이터: controller :8090 /feeder/{arm,release,ratios} (실행 중 변경, 10ms tick 반영)
+  device-plugin 자동 배선(bless_feeder.go)은 LSU · 조합 변경 시에만 동작하므로 안정 상태에서는 충돌 없음
 
-on/off = 이 데몬 기동/종료(롤백). 라이브 광고·플러그인 무수정.
+동작 on/off = 이 데몬의 기동/종료. 광고 · 플러그인은 변경하지 않음.
 """
 import argparse, glob, json, os, signal, threading, time, urllib.request
 from http.server import BaseHTTPRequestHandler, HTTPServer
 
-# SIGTERM 에 finally 를 태운다.
-#   파이썬 기본 SIGTERM 은 인터프리터를 그대로 종료해 finally(원복: ratios_release
-#   + release)가 **실행되지 않는다** — kubectl delete·systemd stop 의 표준 종료
-#   신호가 전부 만료 대기(기본 3s) 경로로 빠진다(실측: SIGTERM 복귀 2.64s =
-#   만료와 동일). SystemExit 로 바꿔 finally 를 타면 즉시 복귀한다.
+# SIGTERM 수신 시에도 finally(원복: ratios_release + release)가 실행되도록 SystemExit 로 변환함
+#   (파이썬 기본 SIGTERM 처리는 finally 없이 종료하므로, 표준 종료 신호에서 임대 만료(기본 3s)까지 기다리게 됨)
 def _on_sigterm(_sig, _frame):
     raise SystemExit(143)
 
 
 signal.signal(signal.SIGTERM, _on_sigterm)
 
-# /healthz 상태 — Running 이 동작을 뜻하지는 않는다.
-#   감시 대상 수·개입 횟수·현재 단계를 노출해 "떠 있는데 아무것도 안 한다"를 구분한다.
+# /healthz 상태 — 감시 대상 수 · 개입 횟수 · 현재 단계를 노출해 실제 동작 여부를 확인할 수 있게 함
 _HEALTH = {"started_at": None, "watched": 0, "interventions": 0, "level": 0,
            "last_tick_age_s": None, "agg": None, "vic": None, "base_p95_ms": None,
            "lease_s": None, "handed_off": False}
@@ -63,38 +58,31 @@ def _serve_health(port):
 _EV_WARNED = False
 
 
-# 대칭 판정 임계 — 임의 상수가 아니라 실측 분포에서 세웠다.
-#   대칭 사례(양쪽이 똑같이 아픈 상황) p95 비: 1.000 / 1.005 / 1.007  (n=3)
-#   비대칭 사례(한쪽만 아픈 상황)   p95 비: 2.196 / 2.214           
-#   두 군 사이(1.007 ~ 2.196)가 완전히 비어 있다. 기하 중간점 1.487 → 1.5 로 둔다.
-#   의미: 양쪽이 비슷하게 아프면 **조일 대상이 없다**. 한쪽을 조여도 손실 이전이지
-#     해소가 아니다(실측: 총합 -16.7%, 서빙 측 -25.0%).
-#     자원 종류(대역폭이냐 SM이냐)를 알 필요가 없다는 것이 이 신호의 장점이다.
+# 대칭 판정 임계
+#   대칭(양쪽이 비슷하게 저하) 사례의 p95 비는 1.0 부근, 비대칭(한쪽만 저하) 사례는 2.2 부근으로 뚜렷이 갈림
+#   두 군의 기하 중간점(약 1.49)을 반올림해 1.5 로 둠
+#   의미: 양쪽이 비슷하게 저하되면 제한할 대상이 없음 (한쪽을 제한해도 손실 이전일 뿐 해소가 아님)
+#   자원 종류(대역폭 / SM)를 몰라도 판정할 수 있다는 장점이 있음
 SYMMETRY_RATIO = 1.5
 
-# 대칭일 때의 중간안 — 완전 생략이 아니다.
-#   3-C 에서 1단계가 **적극적으로 해를 끼쳤으므로** 오탐 비용이 낮지 않다.
-#   한 칸만 내려보고 개선이 없으면 즉시 3단계로 승격한다(6초 → 2초).
+# 대칭일 때의 절충안 — 완전히 생략하지 않음
+#   대칭 상황에서는 1단계 제한이 오히려 손해일 수 있으므로, 한 칸만 내려 보고 개선이 없으면 즉시 3단계로 승격함
 SYM_TRY_STEPS = 1          # 대칭 판정 시 내려볼 사다리 칸 수
 SYM_IMPROVE = 0.05         # '개선' 기준: victim p95 가 5% 이상 낮아져야 한다.
-#   근거: 시험의 회차 간 p95 편차가 83.5~84.9ms(1.7%)였다. 잡음의 약 3배를
-#   개선 문턱으로 두면 우연한 변동을 개선으로 오판하지 않는다.
+#   근거: 회차 간 p95 편차(약 2%)의 약 3배를 개선 기준으로 두어 우연한 변동을 개선으로 오판하지 않음
 
 _WARNED = set()
 
 
 def _warn_once(key, msg):
-    """조용한 폴백 금지 — 같은 사유는 1회만."""
+    """경고 출력 — 같은 사유는 1회만."""
     if key not in _WARNED:
         _WARNED.add(key)
         print(f"[loop][경고] {msg}", flush=True)
 
 
 def _get(url, timeout=2):
-    """GET 헬퍼. 없어서 2단계(actuate_space→_sock_of)가
-    `NameError: name '_get' is not defined` 로 죽었다 — 1단계 사다리를 끝까지 내린 뒤
-    2단계를 시도하는 순간 폐루프 전체가 종료되어 **3단계(재배치 추천)에 영원히
-    도달하지 못했다**. 시험에서 2단계를 얹을 때 빠뜨린 것이다."""
+    """GET 헬퍼 (2단계 actuate_space → _sock_of 경로에서 사용)."""
     try:
         with urllib.request.urlopen(url, timeout=timeout) as r:
             return json.load(r)
@@ -119,12 +107,10 @@ _FEEDER_URL = ["http://localhost:8090"]      # main() 이 실제 값으로 채�
 
 
 def emit_event(reason, msg, warn=False):
-    """K8s Event 발행(외부 모니터링 계층 A-4). 실패는 무시(측정 방해 금지).
+    """K8s Event 발행. 실패해도 제어는 계속함.
 
-    발행 경로를 컨트롤러 `/feeder/mode_event`(= mode_event.py)로
-    모은다. 기존의 자체 kubectl 경로는 실측상 무결함이었으나(default ns + Node 는
-    허용 조합), 경로가 둘이면 같은 결함을 두 번 고치게 된다 — 시험의 422 가
-    mode_event.py 에만 수정된 것이 그 사례다. 컨트롤러 불가 시 kubectl 폴백(경고).
+    발행 경로는 컨트롤러 `/feeder/mode_event`(= mode_event.py)로 일원화함 (경로를 하나로 유지해 수정 지점을 단일화).
+    컨트롤러를 사용할 수 없으면 kubectl 로 폴백하고 경고를 출력함.
     """
     ok = _post(_FEEDER_URL[0] + "/feeder/mode_event",
                {"reason_kind": reason, "tenant": "closed-loop", "mode": reason,
@@ -144,8 +130,7 @@ def emit_event(reason, msg, warn=False):
         subprocess.run(["kubectl", "create", "-f", "-"], input=json.dumps(ev).encode(),
                        timeout=5, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     except Exception as e:
-        # 이벤트 발행 실패는 제어 자체를 막지 않으나, 조용하면
-        #   "제어가 돈 흔적이 없다"로 오인된다. 1회만 알린다.
+        # 이벤트 발행 실패는 제어를 막지 않지만, 기록이 남지 않으므로 1회 경고함
         global _EV_WARNED
         if not _EV_WARNED:
             _EV_WARNED = True
@@ -154,10 +139,10 @@ def emit_event(reason, msg, warn=False):
 
 
 def _declared_class(tenant, sock_dir="/var/lib/kraken/socks"):
-    """역할 소스 통일 — ③(Go 와이어러)이 읽는 **선언 class 파일**을
-    같은 자리에서 읽는다(설계 전제 1: 역할 판정은 한 곳, ③④가 같은 값).
-    obs json 의 class 는 하네스 워커가 쓴 사본이라 ③과 어긋날 수 있다 —
-    이제 obs json 은 **응답 시간 신호로만** 쓴다."""
+    """역할 판정 소스 통일 — device-plugin 자동 배선이 읽는 선언 class 파일을 같은 위치에서 읽음.
+
+    (역할 판정은 한 곳에서 하고, 자동 배선과 간섭 제어가 같은 값을 사용함)
+    obs json 은 응답 시간 신호로만 사용함."""
     if not tenant:
         return None
     try:
@@ -167,21 +152,18 @@ def _declared_class(tenant, sock_dir="/var/lib/kraken/socks"):
 
 
 def read_obs(sync_dir, stale_s, base_p95=None, p95_fallback=False):
-    """obs_*.json 을 읽어 victim/aggressor 로 분류. 신선한 것만.
+    """obs_*.json 을 읽어 victim / aggressor 로 분류. 최신 관측만 사용.
 
-    1차 기준은 class 라벨(memory=victim, compute=aggressor)이며 기존 동작이다.
+    1차 기준은 class 라벨 (memory=victim, compute=aggressor).
 
-    class 만으로는 실제로 아픈 쪽을 못 잡는 경우가 있다.
-      · 이종 라벨(memory+compute)이면 Go 와이어러의 relaxedDecision 이 memory 를
-        **게이트에서 풀어준다**(armed=False). 그래서 라벨상 victim 은 오히려 자유롭고,
-        실측 저하는 게이트에 묶인 compute 쪽에 몰린다(시험: memory 25.71 /
-        compute 10.52 sps). 폐루프는 이미 자유로운 쪽을 지키러 간다.
-      · 반대로 실제 간섭이 크게 나는 조합은 **동종 대역폭 쌍**인데(각 ~61%),
-        동종이면 class 가 같아 aggressor 를 찾지 못하고 개입 자체가 불가능하다.
+    class 만으로는 실제 저하 측을 잡지 못하는 경우가 있음:
+      · 이종 라벨(memory + compute)이면 자동 배선의 relaxedDecision 이 memory 측 게이트를 해제하므로,
+        실제 저하는 게이트에 묶인 compute 측에 나타남
+      · 간섭이 큰 동종(대역폭) 쌍은 class 가 같아 aggressor 를 찾을 수 없음
 
-      → 라벨로 쌍이 성립하지 않을 때만 **실측 저하율**로 대체 판정한다.
-        base_p95 대비 p95 비가 큰 쪽을 victim, 작은 쪽을 aggressor 로 둔다.
-        라벨이 정상적으로 쌍을 이루면 기존 경로 그대로다(동작 무변경).
+      → 라벨로 쌍이 성립하지 않을 때만 실측 저하율로 판정함
+        (base_p95 대비 p95 비가 큰 쪽 = victim, 작은 쪽 = aggressor)
+        라벨로 쌍이 성립하면 기존 경로 그대로 동작함
     """
     now = time.time()
     vic, agg = None, None
@@ -196,17 +178,15 @@ def read_obs(sync_dir, stale_s, base_p95=None, p95_fallback=False):
         if now - o.get("ts", 0) > stale_s:
             continue
         fresh.append(o)
-        # 역할은 **선언 소스(③과 같은 class 파일)**가 정한다.
-        #   선언이 없으면 obs json 의 class 로 폴백(하네스 하위 호환 — 선언 파일은
-        #   libbless 가 같은 env 로 쓰므로 정상 경로에서는 항상 일치한다).
+        # 역할은 선언 소스(자동 배선과 같은 class 파일)로 정함
+        #   선언이 없으면 obs json 의 class 로 폴백 (선언 파일은 libbless 가 같은 env 로 기록하므로 정상 경로에서는 일치함)
         cls = _declared_class(o.get("tenant")) or o.get("class")
         if cls == "memory":
             vic = o
         elif cls == "compute":
             agg = o
             aggs.append(o)
-    # 배치 측이 둘 이상 — 규칙 없던 "마지막 승"을 없앤다.
-    #   근거 있는 규칙이 없으므로 **개입하지 않는다**(근거 없는 칸은 부작위).
+    # 배치(compute) 측이 둘 이상이면 개입 규칙이 정해져 있지 않으므로 개입하지 않음 (이벤트 · 로그만)
     if len(aggs) > 1:
         _warn_once("multi_agg",
                    f"배치(compute) 측이 {len(aggs)}개 — 개입 규칙 미확립이라 "
@@ -217,12 +197,11 @@ def read_obs(sync_dir, stale_s, base_p95=None, p95_fallback=False):
     _HEALTH["multi_agg"] = 0
     if vic is not None and agg is not None:
         return vic, agg
-    # p95 순위 폴백은 **옵션(기본 꺼짐)** — 상주 모드에서 켜지 않는다.
-    #   지켜줄 쪽은 의도(선언)이지 지연 순위가 아니다: prefill 은 스텝당 지연이 원래
-    #   길어 서빙 측으로 오인된다. 시험 동종 쌍 개입 진동의 원인 후보(5부 G2 판정).
+    # p95 순위 폴백은 옵션(기본 꺼짐) — 상주 모드에서는 사용하지 않음
+    #   보호 대상은 선언(의도)으로 정함. prefill 은 스텝당 지연이 원래 길어 지연 순위로는 서빙 측으로 오인될 수 있음
     if not p95_fallback:
         return vic, agg
-    # 라벨로 쌍이 안 서면 실측 저하율로 대체 판정 (조용히 넘어가지 않는다)
+    # 라벨로 쌍이 성립하지 않으면 실측 저하율로 대체 판정 (경고 출력)
     cand = [o for o in fresh if o.get("p95_ms")]
     if len(cand) >= 2:
         cand.sort(key=lambda o: o["p95_ms"], reverse=True)
@@ -242,9 +221,7 @@ def main():
     ap.add_argument("--victim-p95-base", type=float, default=None,
                     help="victim solo p95(ms) 기준선 — 유지율·개입 임계 계산의 분모")
     ap.add_argument("--interval", type=float, default=0.5)
-    # 기본값 1.5 → 1.7. 유래: 시험 — 첫 시도 1.5가 약한 경합에
-    #   과잉 개입해 1.7로 확정했고, 시험·92의 실측(유지율 0.477→0.743)도 전부
-    #   1.7 실행 인자였다. 코드 기본값만 1.5로 남아 있던 불일치 해소.
+    # 기본값 1.7 — 약한 경합에서 과잉 개입을 막기 위한 값
     ap.add_argument("--k-intervene", type=float, default=1.7)   # baseline×이 값 초과 → 조임
     ap.add_argument("--k-release", type=float, default=1.2)     # baseline×이 값 미만 → 풂 후보
     ap.add_argument("--intervene-hold", type=float, default=2.0,
@@ -279,16 +256,11 @@ def main():
 
     steps = [float(x) for x in a.steps.split(",")]
     _FEEDER_URL[0] = a.feeder_url          # emit_event 가 mode_event 경유로 쓴다
-    # 기준선을 외부에서 받지 않고 **개입 전(level 0) 관측으로 스스로 잡는다.**
-    #   외부 주입(--victim-p95-base)은 두 번 사고를 냈다:
-    #     시험 — 가짜 단독(89:1)으로 기준선이 2배 부풀어 측정 전체 무효
-    #     시험    — 하네스가 값을 하드코딩(810.7)
-    #   자기 교정으로 바꾸면 단독 측정 회차 자체가 불필요해지고 두 사고의 원인이
-    #   구조적으로 사라진다. 외부 워크로드에 기준선을 미리 재둘 필요도 없다(이식성).
-    #   한계: 폐루프가 **이미 경합이 시작된 뒤** 붙으면 기준선이 이미 저하된 값이다.
-    #     붙는 시점을 제어할 수 있느냐가 갈림길이므로, 기준을 언제·얼마로 잡았는지
-    #     반드시 로그에 남긴다(아래 BASE_LOCK).
-    #   --victim-p95-base 를 주면 그 값을 쓴다(구 동작 호환·대조용).
+    # 기준선은 외부에서 받지 않고 개입 전(level 0) 관측으로 스스로 설정함
+    #   - 외부 주입 기준선은 잘못된 단독 측정 · 하드코딩 값에 영향을 받을 수 있음
+    #   - 자기 교정 방식은 단독 측정 회차가 필요 없고, 외부 워크로드에도 그대로 적용 가능함
+    #   한계: 이미 경합이 시작된 뒤 붙으면 기준선이 저하된 값이 됨 → 기준 설정 시점과 값을 로그에 기록함 (BASE_LOCK)
+    #   --victim-p95-base 를 지정하면 그 값을 사용함 (비교용)
     base = a.victim_p95_base
     self_base = {}          # tenant/name → 자기 기준 p95
     base_locked = [False]
@@ -319,43 +291,30 @@ def main():
     retention_last = [0.0]   # 유지율 보고 주기 앵커
 
     # ── 단계 승격 ────────────────────────────────────────────
-    # 단계 순서: 계획서는 SM 재조정(공간)을 1단계, 시간 재조정을 2단계로 두었으나
-    #   **현재 구현(시간 우선)을 유지하고 계획서 쪽을 고치는 것이 맞다.** 근거 둘:
-    #     ① 공간 축은 런타임 재설정이 불가하다. space_mode=mps_env 는 프로세스 단위
-    #        환경변수라 libbless 가 reconf_sm/set_limit_pct 를 REJECT 한다
-    #        ("런타임 공간 재설정 불가 — 재스폰으로 처리할 것", libbless.cpp:995).
-    #        해소 수단이 재스폰뿐이면 그것은 '해소'가 아니라 '재배치'다 → 3단계에 속한다.
-    #     ② 봉투 정책 결론상 이기종 쌍의 이득은 메모리 측을 **시간 게이트에서 풀어주는**
-    #        데서 나왔고 공간 상한 자체는 비용이었다. 공간을 먼저 조이는 순서는 효과 면에서도
-    #        근거가 없다.
-    #   → 1단계 시간 재조정 → (해소 안 되면) 2단계 SM 재조정은 **현 구조에서 불가** →
-    #     3단계 재배치 추천으로 승격한다.
+    # 단계 순서: 1단계 시간 재조정 → 2단계 SM 재조정 → 3단계 재배치 추천
+    #   ① 공간 축은 실행 중 재설정이 불가함 (mps_env 는 프로세스 단위 환경 변수이므로 libbless 가 reconf_sm /
+    #      set_limit_pct 를 거부함). 재설정 수단이 재스폰뿐이면 재배치(3단계)에 해당함
+    #   ② 이기종 쌍의 이득은 메모리 측을 시간 게이트에서 해제하는 데서 나오며, 공간 상한 자체는 비용임
+    #   → 1단계 시간 재조정으로 해소되지 않으면 3단계 재배치 추천으로 승격함
     #
-    # 승격 기준(임의 상수 금지):
-    #   PROMOTE_AFTER_S — 1단계 사다리를 끝까지 내렸는데도 저하가 지속된 시간.
-    #     steps 마지막 칸까지 가는 데 min_dwell×(len(steps)-1) 이 걸리므로, 그 두 배를
-    #     기다린 뒤에도 안 풀리면 시간 축으로는 못 푼다고 본다.
+    # 승격 기준:
+    #   PROMOTE_AFTER_S — 1단계 사다리를 끝까지 내린 뒤에도 저하가 지속된 시간
+    #     마지막 칸까지 min_dwell × (len(steps)-1) 이 걸리므로, 그 두 배가 지나도 해소되지 않으면 시간 축으로는 해소 불가로 판단함
     PROMOTE_AFTER_S = max(4.0, a.min_dwell * (len(steps) - 1) * 2)
     promoted_at = [0.0]      # 3단계 발행 시각(재발행 억제)
-    # 재배치 추천 발행 후에는 시간 축 조정을 멈춘다.
-    #   3단계 이벤트가 `TimeAxisExhausted` 라고 명시해놓고 계속 조이는 것은 앞뒤가 안 맞고,
-    #   시험에서 victim 역전(off 0.91 → on 0.79)의 유력 원인으로 지목됐다
-    #   (승격 후 TIGHTEN 4회가 더 돌았다).
-    #   상태 처리: 그 시점의 사다리 위치를 **유지**한다(원복하지 않는다).
-    #     이유 — 원복은 aggressor 몫을 갑자기 되돌려 또 한 번 급변을 만든다. 승격은
-    #     "여기서 더 못 한다"는 선언이지 "제어를 취소한다"가 아니므로 현 상태 동결이 맞다.
+    # 재배치 추천 발행 후에는 시간 축 조정을 중단함
+    #   - 3단계 이벤트(`TimeAxisExhausted`) 발행 후 계속 제한하면 victim 측이 오히려 저하될 수 있음
+    #   - 그 시점의 사다리 위치를 유지함 (원복하면 aggressor 몫이 급변하므로 현 상태를 고정함)
     handed_off = [False]     # 상위(재배치)로 넘긴 뒤 = 시간 축 동결
-    # 기준을 잡은 그 틱에는 대칭을 판정하지 않는다.
-    #   자기 기준으로 나누므로 BASE_LOCK 시점의 저하율은 정의상 1.000 이고,
-    #   같은 틱에 판정하면 **언제나 대칭**이 된다(1차 재실행에서 전 회차 sym=1.000).
-    #   기준 확정 후 저하가 실제로 벌어질 시간을 준 뒤 판정한다.
-    SYM_DECIDE_AFTER_S = 3.0   # = intervene_hold 기본값과 같게. 개입 판정과 같은 시점에 확정
+    # 기준을 설정한 tick 에는 대칭을 판정하지 않음
+    #   (자기 기준으로 나누므로 BASE_LOCK 시점 저하율은 항상 1.0 → 같은 tick 에 판정하면 항상 대칭이 됨)
+    #   기준 확정 후 실제 저하가 나타날 시간을 둔 뒤 판정함
+    SYM_DECIDE_AFTER_S = 3.0   # intervene_hold 기본값과 같음 — 개입 판정과 같은 시점에 확정
     base_lock_t = [None]
     REEMIT_S = 30.0          # 같은 추천을 반복 발행하지 않는 최소 간격
 
     def emit_relocation(agg_tenant, vic_tenant, usage_note):
-        """3단계 — 재배치 '추천'. 파드를 옮기지 않는다. 외부 모니터링 계층 수집 경로와
-        외부 스케줄링 계층이 소비 대상이다."""
+        """3단계 — 재배치 추천. 파드를 직접 옮기지 않음 (외부 모니터링 · 스케줄링 계층이 이벤트를 소비함)."""
         now = time.time()
         if now - promoted_at[0] < REEMIT_S:
             return False
@@ -376,51 +335,42 @@ def main():
         log(f"{now:.2f}", "PROMOTE-3", agg_tenant, json.dumps(payload, ensure_ascii=False)[:200])
         ok = _post(f"{a.feeder_url}/events/relocation", payload)
         if not ok:
-            # 발행 실패를 조용히 넘기지 않는다
+            # 발행 실패 시 경고 출력
             print(f"[loop][경고] 재배치 추천 발행 실패 — 수신자가 이 신호를 받지 못한다. "
                   f"payload={json.dumps(payload, ensure_ascii=False)[:160]}", flush=True)
         return True
 
     # ── 2단계 — 공간(QMD TPC 마스크) 재조정 ──────────────────
-    # 시험에서 "현 구조상 불가"로 판정했던 것을 QMD 로 실현한다.
-    #   mps_env 는 프로세스 단위 env 라 런타임 재설정을 거부하지만(libbless.cpp),
-    #   QMD 는 커널 런치마다 마스크를 얹으므로 실행 중 변경이 된다(시험 실측:
-    #   3회 연속 변경, 무중단, 안정화 ~2초).
+    #   mps_env 는 프로세스 단위 env 라 실행 중 재설정이 불가하지만,
+    #   QMD 는 커널 런치마다 마스크를 적용하므로 실행 중 변경이 가능함 (QMD 모드에서만 동작)
+    #   순서는 1단계 시간 → 2단계 공간 — 시간 축이 비용이 작고 되돌리기 쉬움
     #
-    # 순서는 시험 판단을 유지한다 — 1단계 시간, 2단계 공간.
-    #   근거는 그대로다: 공간 조정은 봉투 정책상 이득의 원천이 아니었고(P−C = −0.030),
-    #   시간 축이 더 싸고 되돌리기 쉽다.
-    #
-    # 승격 기준(임의 상수 금지):
-    #   SPACE_AFTER_S — 시간 사다리를 끝까지 내린 뒤에도 저하가 지속된 시간.
-    #     3단계(재배치)의 PROMOTE_AFTER_S 보다 **먼저** 와야 하므로 그 절반으로 둔다.
-    #     즉 시간(1) → 공간(2) → 재배치(3) 순으로 자연히 승격된다.
-    #   SPACE_STEPS — 공간 사다리. 시간 사다리(steps)와 같은 모양으로 두어
-    #     두 축이 같은 속도로 움직이게 한다. pct 이므로 100 을 곱한다.
+    # 승격 기준:
+    #   SPACE_AFTER_S — 시간 사다리를 끝까지 내린 뒤에도 저하가 지속된 시간
+    #     3단계(재배치)의 PROMOTE_AFTER_S 보다 먼저 와야 하므로 그 절반으로 둠 → 시간(1) → 공간(2) → 재배치(3) 순 승격
+    #   SPACE_STEPS — 공간 사다리. 시간 사다리(steps)와 같은 모양으로 두어 두 축이 같은 속도로 움직이게 함 (pct 단위)
     SPACE_AFTER_S = PROMOTE_AFTER_S / 2.0
     SPACE_STEPS = [int(x * 100) for x in steps]      # 예: [100, 70, 50, 40] %
     space_level = [0]
     space_last = [0.0]
     # 대칭 판정 상태
-    sym_tried = [False]        # 대칭 경로에서 사다리를 한 칸 내려봤는가
+    sym_tried = [False]        # 대칭 경로에서 사다리를 한 칸 내렸는지 여부
     sym_p95_at_try = [None]    # 그 시점 victim p95 (개선 판정 기준)
     sym_promoted = [False]
-    # 대칭 판정은 **개입 전에 한 번 확정하고 고정**한다.
-    #   매 틱 재판정하면 안 된다 — 사다리를 내리는 순간 한쪽만 조여지므로
-    #   대칭성이 개입 자신 때문에 깨지고, 그 다음 틱에 '비대칭'으로 판정돼
-    #   대칭 경로를 이탈한다(실측: sym 분포 min 1.000 / 중앙값 2.13 / max 3.14, n=332×3).
+    # 대칭 판정은 개입 전에 한 번 확정하고 고정함
+    #   (매 tick 재판정하면 사다리를 내리는 순간 한쪽만 제한되어 대칭성이 깨지고, 다음 tick 에 비대칭으로 판정됨)
     sym_locked = [None]        # None=미확정, True/False=확정
-    SPACE_DWELL = max(2.0, a.min_dwell * 2)          # 공간은 시간보다 느리게 움직인다
+    SPACE_DWELL = max(2.0, a.min_dwell * 2)          # 공간 축은 시간 축보다 느리게 조정
 
     def _sock_of(tenant):
-        """feeder status 에서 해당 테넌트의 libbless 소켓 경로를 얻는다."""
+        """feeder status 에서 해당 테넌트의 libbless 소켓 경로 조회."""
         st = _get(f"{a.feeder_url}/feeder/status")
         if not st:
             return None
         return (st.get("tenants", {}).get(tenant) or {}).get("sock")
 
     def actuate_space(lvl, agg_tenant, reason):
-        """2단계 — aggressor 의 TPC 몫을 줄인다. QMD 모드에서만 유효하다."""
+        """2단계 — aggressor 의 TPC 몫을 줄임 (QMD 모드에서만 유효)."""
         sock = _sock_of(agg_tenant)
         if not sock:
             print(f"[loop][경고] 2단계: {agg_tenant} 소켓을 찾지 못해 공간 재조정을 "
@@ -434,7 +384,7 @@ def main():
             c.sendto(f"qmd_pct {pct}".encode(), sock)
             c.close()
         except Exception as e:
-            # 조용한 폴백 금지
+            # 실패 시 경고 출력
             print(f"[loop][경고] 2단계 전송 실패 tenant={agg_tenant} sock={sock} "
                   f"err={e!r} → 공간 몫이 바뀌지 않았다", flush=True)
             return False
@@ -442,14 +392,13 @@ def main():
         return True
 
     def actuate(lvl, agg_tenant, reason):
-        # 관측 전용 — 부작위를 로그로 남긴다(조용한 무동작 금지)
+        # 관측 전용 모드 — 실행하지 않은 조치를 로그로 남김
         if a.observe_only:
             log(f"{time.time():.2f}", "OBSERVE-ONLY", agg_tenant,
                 f"lvl={lvl}", reason, "(actuate 생략)")
             return
         if lvl == 0:
-            # NONE 으로 돌아갈 때 임대도 반드시 푼다 —
-            #   release 만으로는 내려간 ratio 가 남는다.
+            # NONE 으로 돌아갈 때 임대도 해제함 (release 만으로는 낮춘 ratio 가 남음)
             _post(f"{a.feeder_url}/feeder/ratios_release", {"tenants": [agg_tenant]})
             _post(f"{a.feeder_url}/feeder/release", {"tenant": agg_tenant})
         else:
@@ -459,9 +408,9 @@ def main():
                    "lease_s": a.ratio_lease_s})
 
     def renew_lease(lvl, agg_tenant):
-        """임대 갱신 — 개입 중에는 매 틱 만료를 민다.
-        이것이 없으면 lease 가 만료돼 개입이 저절로 풀린다. 반대로 이 갱신이
-          끊기면(프로세스 사망) feeder 가 스스로 계약값으로 되돌린다 = 의도한 동작."""
+        """임대 갱신 — 개입 중에는 매 tick 만료를 연장함.
+
+        갱신이 없으면 임대 만료로 개입이 해제되고, 프로세스가 중단되면 feeder 가 계약값으로 복귀함 (의도된 동작)."""
         if lvl <= 0:
             return
         _post(f"{a.feeder_url}/feeder/ratios",
@@ -477,12 +426,9 @@ def main():
             vic, agg = read_obs(a.sync_dir, a.stale, p95_fallback=a.p95_fallback)
 
             # ── 파드 세대 인식 ──────────────────────────────
-            #   감지 기준 = **obs name → tenant(devID) 매핑의 변화.** 파드가 교체되면
-            #   obs 파일명(name)은 같아도 devID 가 바뀐다(시험 실측: 옛 devID 로
-            #   renew/arm 400 연발). devID 는 ③(class 파일 경로)·회계의 정체성이므로
-            #   같은 기준을 쓴다. 교체 감지 시 **옛 세대의 것을 전부 버린다** —
-            #   기준선(self_base/base)·대칭 판정·사다리 위치·핸드오프. 임대는
-            #   시험 만료가 스스로 걷는다(여기서 옛 devID 로 아무것도 보내지 않는다).
+            #   감지 기준 = obs name → tenant(devID) 매핑 변화
+            #   파드가 교체되면 obs 파일명은 같아도 devID 가 바뀜. 교체 감지 시 이전 세대의 상태를 모두 폐기함
+            #   (기준선 · 대칭 판정 · 사다리 위치 · 핸드오프). 임대는 만료로 자동 해제됨
             gen_reset = False
             for o in (vic, agg):
                 if not o:
@@ -490,9 +436,8 @@ def main():
                 nm, tn = o.get("name"), o.get("tenant")
                 if not nm or not tn:
                     continue
-                # 세대 = (devID, pid). devID 만으로는 부족하다 — G456 실측에서
-                #   파드 교체 후 kubelet 이 **같은 devID 를 재할당**해 감지가 뚫렸다.
-                #   pid 는 새 컨테이너에서 반드시 바뀐다(worker 가 obs 에 기록).
+                # 세대 = (devID, pid) — 파드 교체 후 같은 devID 가 재할당될 수 있으므로 pid 도 함께 사용함
+                #   (pid 는 새 컨테이너에서 반드시 바뀜, 워크로드가 obs 에 기록)
                 gen = (tn, o.get("pid"))
                 old_gen = name_gen.get(nm)
                 if old_gen is not None and old_gen != gen:
@@ -502,24 +447,22 @@ def main():
                 name_gen[nm] = gen
             if gen_reset:
                 self_base.clear()
-                base = a.victim_p95_base          # 외부 주입값 외에는 다시 잡는다
+                base = a.victim_p95_base          # 외부 주입값이 아니면 다시 설정
                 base_locked[0] = False; base_lock_t[0] = None
                 sym_locked[0] = None; sym_tried[0] = False; sym_p95_at_try[0] = None
                 sym_promoted[0] = False; handed_off[0] = False
                 level = 0; above_since = None; below_since = None
-                last_agg = None                   # 옛 devID 로 요청이 나가지 않게 끊는다
+                last_agg = None                   # 이전 devID 로 요청이 나가지 않게 초기화
                 _HEALTH["gen_resets"] = _HEALTH.get("gen_resets", 0) + 1
 
-            # 신호 없는 파드 노출 — feeder 테넌트 중 obs 가 없는 수.
-            #   이 파드들은 개입 대상이 아니다(조용히 넘기지 않는다).
+            # 신호 없는 파드 노출 — feeder 테넌트 중 obs 가 없는 수 (개입 대상 아님, 수치로 노출)
             if now - nosig_check[0] >= 5.0:
                 nosig_check[0] = now
                 try:
                     st = json.load(urllib.request.urlopen(
                         a.feeder_url + "/feeder/status", timeout=2))
                     tens = set(st.get("tenants", {}))
-                    # 신호 유무 = obs 파일의 존재(신선)이지 역할 분류가 아니다 —
-                    #   동종·무선언이라 vic/agg 가 안 서도 신호는 있는 것이다(G2 실측 교정)
+                    # 신호 유무 = 최신 obs 파일 존재 여부 (역할 분류와 무관)
                     seen = set()
                     for _p in glob.glob(os.path.join(a.sync_dir, "obs_*.json")):
                         try:
@@ -545,12 +488,12 @@ def main():
             if not last_agg:
                 continue  # aggressor 미등장 — 대상 없음
             # 초기화: aggressor 를 능동 release → "평상시=제어없음=off"(Go 와이어러 arm 무효화).
-            # 이게 없으면 미개입 상태에서도 와이어러의 고정 arm 이 남아 손실이 생긴다.
+            # 미개입 상태에서도 자동 배선의 고정 arm 이 남아 손실이 생기지 않도록 처리함
             if newly and level == 0:
                 actuate(0, last_agg, "init-release(NONE=off)")
                 log(f"{now:.2f}", "-", "-", 0, steps[0], transitions, "INIT_RELEASE")
 
-            # 안전 기본값: victim 관측 부재/stale → 보수 단계로(WC 유지)
+            # 안전 기본값: victim 관측이 없거나 오래되면 보수 단계로 (WC 유지)
             if not vic or vic.get("p95_ms") is None:
                 if level != a.safe_level and (now - last_change) >= a.min_dwell:
                     old = level; level = a.safe_level; last_change = now; transitions += 1
@@ -559,9 +502,7 @@ def main():
                 continue
 
             p95 = vic["p95_ms"]
-            # 기준선 확정(BASE_LOCK)이 r 계산보다 먼저여야 한다.
-            #   자기 교정 도입 후 base 가 None 으로 시작하므로 순서가 뒤바뀌면
-            #   `TypeError: float / NoneType` 로 폐루프가 즉시 죽는다(1차 실행 전 회차 실패).
+            # 기준선 확정(BASE_LOCK)은 r 계산보다 먼저 수행해야 함 (base 가 None 으로 시작하므로)
             ap95_pre = (agg or {}).get("p95_ms")
             if not base_locked[0] and level == 0 and p95 and ap95_pre:
                 vk0 = (vic.get("name") or vic.get("tenant") or "vic")
@@ -573,14 +514,13 @@ def main():
                 log(f"{now:.2f}", "BASE_LOCK", f"{vk0}={p95:.1f}ms",
                     f"{ak0}={ap95_pre:.1f}ms", f"r_base={base:.1f}", "-", "-", "-")
             if base is None:
-                # 아직 두 관측이 다 모이지 않았다 — 판정을 미룬다(조용히 넘기지 않는다)
+                # 두 관측이 모두 모이지 않음 — 판정 보류 (경고 출력)
                 _warn_once("base_wait", "기준선 미확정(관측 2개 대기 중) → 판정 보류")
                 time.sleep(a.interval); continue
             r = p95 / base
             act = "hold"
 
-            # 유지율 보고 — victim 의 base/p95 를 컨트롤러로.
-            #   신호가 있는 테넌트만 보낸다(없는 것을 0 으로 채우지 않는다).
+            # 유지율 보고 — victim 의 base/p95 를 컨트롤러로 전송함 (신호가 있는 테넌트만)
             if a.report_retention and now - retention_last[0] >= 1.0:
                 retention_last[0] = now
                 _post(f"{a.feeder_url}/feeder/retention",
@@ -589,17 +529,14 @@ def main():
                        "p95_ms": p95, "base_ms": base, "ts": now})
 
             # ── 대칭 판정 ────────────────────────────────────
-            #   양쪽이 비슷하게 아프면 조일 대상이 없다 → 사다리를 끝까지 내리는 동안
-            #   상황만 악화시킨다(총합 -16.7%, 서빙 측 -25.0%).
-            #   완전 생략이 아니라 **한 칸만 시도 후 즉시 승격**한다(오탐 비용 대비).
-            #   비대칭이면 이 블록을 통째로 건너뛴다 — 기존 동작이 그대로 보존된다.
+            #   양쪽이 비슷하게 저하되면 제한할 대상이 없으므로 사다리를 끝까지 내리면 상황만 악화됨
+            #   완전히 생략하지 않고 한 칸만 시도한 뒤 즉시 승격함. 비대칭이면 이 블록을 건너뜀
             ap95 = ap95_pre
-            # sym 을 **절대 p95 비가 아니라 각자의 저하율 비**로 계산한다.
-            #   역할이 다르면 기준 지연이 13배까지 차이 나(prefill 810.7 / decode 61.6)
-            #   둘이 똑같이 아파도 절대 비가 커져 항상 비대칭으로 판정됐다.
+            # sym 은 절대 p95 비가 아니라 각자의 저하율 비로 계산함
+            #   (역할이 다르면 기준 지연 차이가 커서 절대 비로는 항상 비대칭으로 판정됨)
             sym = None; sym_abs = None
             if ap95 and p95:
-                sym_abs = max(p95, ap95) / min(p95, ap95)     # 구 지표(대조용 기록)
+                sym_abs = max(p95, ap95) / min(p95, ap95)     # 절대 비 (비교용 기록)
                 vk = (vic.get("name") or vic.get("tenant") or "vic")
                 ak = ((agg or {}).get("name") or (agg or {}).get("tenant") or "agg")
                 bv, ba = self_base.get(vk), self_base.get(ak)
@@ -629,7 +566,7 @@ def main():
                         log(f"{now:.2f}", f"{p95:.1f}", f"{r:.2f}", level, steps[level],
                             transitions, f"SYM_TRY({old_lv}->{level})")
                     continue
-                # 한 칸 내려본 뒤 — 개선 없으면 즉시 3단계
+                # 한 칸 내린 뒤 개선이 없으면 즉시 3단계
                 if (now - last_change) >= a.min_dwell:
                     prev = sym_p95_at_try[0] or p95
                     improved = (prev - p95) / prev >= SYM_IMPROVE
@@ -639,9 +576,7 @@ def main():
                         sym_tried[0] = False; sym_p95_at_try[0] = None
                     else:
                         sym_promoted[0] = True
-                        # sym 이 None 인 틱(관측 한쪽 결손)에
-                        #   이 분기로 들어오면 f-string 포맷이 TypeError 로 ④ 전체를
-                        #   죽였다(G456 loop2 크래시 실측). 상주 프로세스에서 치명적.
+                        # sym 이 None 인 tick(한쪽 관측 결손)에서도 포맷 오류가 나지 않도록 처리함
                         emit_relocation(last_agg, vic.get("tenant") if vic else None,
                                         f"symmetric-degradation sym={sym if sym is None else round(sym,3)} "
                                         f"one-step-no-improve({(prev-p95)/prev*100:+.1f}%)")
@@ -650,40 +585,35 @@ def main():
                             transitions, "SYM_PROMOTE-3")
                     continue
                 continue
-            # 비대칭으로 확정됐으면 아래 기존 로직이 그대로 돈다(동작 보존).
+            # 비대칭으로 확정되면 아래 기존 로직이 그대로 동작함
             if sym_locked[0] is None:
-                # 대칭 판정 확정 전에는 사다리를 내리지 않는다 — 개입이 대칭성을
-                # 스스로 깨뜨리기 때문(처방과 같은 이유).
+                # 대칭 판정 확정 전에는 사다리를 내리지 않음 (개입이 대칭성을 깨뜨리므로)
                 log(f"{now:.2f}", f"{p95:.1f}", f"{r:.2f}", level, steps[level],
                     transitions, "SYM_WAIT",
                     (f"sym={sym:.3f}/abs={sym_abs:.3f}" if sym and sym_abs else "sym=NA"))
                 time.sleep(a.interval); continue
 
-            # 상위로 넘긴 뒤에는 시간 축을 건드리지 않는다(현 위치 동결).
+            # 상위로 넘긴 뒤에는 시간 축을 변경하지 않음 (현 위치 고정)
             if handed_off[0]:
-                # 동결도 임대 갱신은 계속한다. 이 갱신이 없으면
-                #   동결 3초(기본 임대) 뒤 feeder 만료가 계약값으로 되돌려 —
-                #   살아 있는 ④의 의도된 동결이 저절로 풀렸다(0부 실확인 결함).
-                #   갱신을 여기서 이어가면: 산 ④의 동결 = 유지, ④ 사망 = 만료
-                #   복귀 — "동결은 만료 예외" 같은 구분 불가능한 특례가 필요 없다.
+                # 고정 상태에서도 임대 갱신은 계속함
+                #   (갱신이 없으면 기본 임대 만료 후 계약값으로 복귀해 고정이 풀림.
+                #    프로세스가 중단되면 만료 복귀 — 별도 예외 처리가 필요 없음)
                 renew_lease(level, last_agg)
                 log(f"{now:.2f}", f"{p95:.1f}", f"{r:.2f}", level, steps[level],
                     transitions, "FROZEN(handed-off)",
                     (f"sym={sym:.3f}/abs={sym_abs:.3f}" if sym and sym_abs else "sym=NA"))
                 time.sleep(a.interval); continue
 
-            # 개입: 임계 초과가 intervene_hold 초 이상 지속돼야 조임(순간 스파이크 무시)
+            # 개입: 임계 초과가 intervene_hold 초 이상 지속되어야 제한함 (순간 스파이크 무시)
             if r > a.k_intervene:
                 if above_since is None:
                     above_since = now
             else:
                 above_since = None
             sustained = above_since is not None and (now - above_since) >= a.intervene_hold
-            # 3단계 승격 — 사다리 끝(level=max)에서도 저하가 지속되면
-            #   시간 축으로는 못 푼다. 공간 축은 런타임 재설정 불가이므로 재배치를 추천한다.
-            # 2단계 — 시간 사다리 끝에서 SPACE_AFTER_S 지속 시 공간 조임.
-            #   충돌 방지: 시간 축은 이미 최저 단계(steps[-1])로 고정된 상태에서만
-            #     공간을 건드린다. 둘이 동시에 내려가면 과하게 줄어든다.
+            # 3단계 승격 — 사다리 끝(level=max)에서도 저하가 지속되면 시간 축으로는 해소 불가. 재배치를 추천함
+            # 2단계 — 시간 사다리 끝에서 SPACE_AFTER_S 지속 시 공간 제한
+            #   시간 축이 최저 단계(steps[-1])로 고정된 상태에서만 공간을 조정함 (동시에 내리면 과도하게 줄어듦)
             if (sustained and level >= len(steps) - 1
                     and above_since is not None
                     and (now - above_since) >= SPACE_AFTER_S
@@ -697,7 +627,7 @@ def main():
                         emit_event("SpaceControlApplied",
                                    f"aggressor TPC → {SPACE_STEPS[space_level[0]]}% "
                                    f"(time axis exhausted, r={r:.2f})")
-            # 저하가 풀리면 공간도 되돌린다(진동 방지: 시간 축이 완전히 풀린 뒤에만)
+            # 저하가 해소되면 공간도 복원함 (진동 방지: 시간 축이 완전히 해제된 뒤에만)
             if level == 0 and space_level[0] > 0 and (now - space_last[0]) >= SPACE_DWELL:
                 space_level[0] = 0
                 space_last[0] = now
@@ -712,7 +642,7 @@ def main():
                 handed_off[0] = True      # 시간 축 동결
             if sustained and level < len(steps) - 1 and (now - last_change) >= a.min_dwell:
                 old = level; level += 1; last_change = now; below_since = None
-                above_since = now; transitions += 1        # 다음 단계도 재확인 요구
+                above_since = now; transitions += 1        # 다음 단계도 재확인 필요
                 actuate(level, last_agg, f"intervene r={r:.2f} {old}->{level}")
                 act = "TIGHTEN"
                 if a.emit_events and old == 0:
@@ -730,7 +660,7 @@ def main():
                     if a.emit_events:
                         emit_event("ControlModeSwitched", f"level {old}->{level} ratio={steps[level]}")
             else:
-                below_since = None  # 중간 구간 = 유지(진동 방지 데드밴드)
+                below_since = None  # 중간 구간 = 유지 (진동 방지 데드밴드)
 
             renew_lease(level, last_agg)   # 개입 중 임대 갱신
             _LAST_TICK[0] = now
@@ -742,7 +672,7 @@ def main():
             log(f"{now:.2f}", f"{p95:.1f}", f"{r:.2f}", level, steps[level], transitions, act,
                 (f"sym={sym:.3f}/abs={sym_abs:.3f}" if sym and sym_abs else "sym=NA"))
     finally:
-        # 종료 시 aggressor 원복(release) — 다음 실험 오염 방지
+        # 종료 시 aggressor 원복(release) — 다음 실행에 영향이 남지 않게 함
         if last_agg:
             _post(f"{a.feeder_url}/feeder/ratios_release", {"tenants": [last_agg]})
             _post(f"{a.feeder_url}/feeder/release", {"tenant": last_agg})

@@ -100,12 +100,11 @@ class Handler(BaseHTTPRequestHandler):
         elif self.path == "/stats":
             self._send_json({"stats": _scheduler.get_stats()})
         elif self.path.split("?")[0].rstrip("/") == "/capacity":
-            # A-2 규격: 가용 용량 조회. shim(:8091) 흡수 — 팟 내 catalog(factor)
-            # + physical(shm) + feeder(slices) 조합. K8s allocatable 대신 factor로 광고 산출.
+            # 가용 용량 조회 — catalog(배율 · 물리 LSU) + physical(shm) + feeder(slices) 조합
+            #   K8s allocatable 대신 배율로 광고량을 산출함
             self._send_json(_capacity_response())
         elif self.path.split("?")[0].rstrip("/") == "/metrics":
-            # A-4·v1.3 38장 실서빙 — /capacity 와 같은 소스.
-            # 시험까지 이 경로는 404 였고 kraken_* 는 미가동 스텁 전용이었다.
+            # Prometheus 지표 — /capacity 와 같은 소스 사용
             self._send_text(_metrics_response())
         else:
             self._send_json({"error": "not found"}, 404)
@@ -113,8 +112,7 @@ class Handler(BaseHTTPRequestHandler):
     def do_POST(self):
         body = self._read_json()
 
-        # 폐루프 라우트 위임 (/priority,/urgent, 
-        # /booster 추가 — 기존 /policy/priority(shm write, deprecated)와 별개)
+        # 폐루프 라우트 위임 (/priority, /urgent, /booster — 기존 /policy/priority(shm 기록, 폐기 예정)와 별개)
         if self.path.startswith(("/feeder/", "/lifecycle/", "/events/", "/subscribe",
                                  "/priority", "/urgent", "/booster/",
                                  "/scanner/")):
@@ -163,10 +161,9 @@ class Handler(BaseHTTPRequestHandler):
         elif self.path == "/policy/weights":
             weights = body.get("weights", [])
             _scheduler.set_weights(weights)
-            # weight 를 feeder 까지 배선한다.
-            #   시험: SHM policy.weights 에는 기록됐으나 게이트를 움직이는
-            #   feeder 가 그 값을 보지 않아 weight 2:1/4:1 에서도 처리량 비가 1.00 이었다.
-            #   SHM 판독 책임은 여기(controller)에 둔다 — feeder 는 순수 분배기로 남긴다.
+            # weight 를 feeder 까지 전달함
+            #   SHM policy.weights 에만 기록하면 게이트를 조정하는 feeder 에 반영되지 않으므로 직접 전달함
+            #   SHM 판독은 controller 가 담당하고 feeder 는 분배만 수행함
             wmap, unmapped = {}, 0
             try:
                 shm = _scheduler.shm
@@ -178,7 +175,7 @@ class Handler(BaseHTTPRequestHandler):
                         unmapped += 1
                 loop_api._feeder.set_weights(wmap)
             except Exception as e:
-                # 조용한 폴백 금지
+                # 실패 시 경고 출력
                 print(f"[controller][경고] weight→feeder 배선 실패 err={e!r} "
                       f"→ feeder 는 LSU 비례만 적용한다(weight 무시).", flush=True)
             if unmapped:
@@ -217,20 +214,17 @@ class Handler(BaseHTTPRequestHandler):
             self._send_json({"error": "not found"}, 404)
 
 
-# ── A-2 가용 용량 (shim :8091 흡수) ─────────────────────────────────
+# ── 가용 용량 (/capacity) ─────────────────────────────────
 _CATALOG_PATH = os.environ.get("KRAKEN_CATALOG", "/etc/kraken/catalog.json")
-_CAT_WARNED = False   # 폴백 경고 1회만
+_CAT_WARNED = False   # 폴백 경고는 1회만
 _FEEDER_WARNED = False
 _NODE_WARNED = False
 
 
 def _node_name():
-    """노드명 폴백 고지.
-    KRAKEN_NODE 미설정 시 개발 노드명으로 폴백한다 — 다른 노드에 배포하면
-    /capacity 가 잘못된 노드를 가리키는데 아무 신호가 없다(하드코딩 10건).
-    """
-    # KRAKEN_NODE_NAME(fieldRef, 5)도 본다 — DS 가 이미
-    # 넣어주는 값이라 폴백 경고 없이 어느 노드서든 맞는 이름이 나온다.
+    """노드명 조회. KRAKEN_NODE 가 없으면 개발 노드명으로 폴백하고 경고를 출력함
+    (다른 노드에 배포할 때 /capacity 의 node 필드가 틀리는 것을 알 수 있게 함)."""
+    # KRAKEN_NODE_NAME(DaemonSet fieldRef)도 확인함 — 어느 노드에서든 정확한 이름 사용
     v = os.environ.get("KRAKEN_NODE") or os.environ.get("KRAKEN_NODE_NAME")
     if v:
         return v
@@ -243,7 +237,7 @@ def _node_name():
 
 
 def _capacity_response():
-    """A-2 규격 응답. 팟 내 catalog(factor·physical_lsu) + shm + feeder(slices) 조합."""
+    """가용 용량 응답. 파드 내 catalog(배율 · physical_lsu) + shm + feeder(slices) 조합."""
     phys_lsu, factor, measured = 178, 1.0, True
     try:
         cat = json.load(open(_CATALOG_PATH))
@@ -252,9 +246,7 @@ def _capacity_response():
         if devs:
             phys_lsu = max(d["lsu"] for d in devs)
     except Exception as e:
-        # 조용한 폴백 금지 — 무엇을 못 읽었고 무엇으로 대체했는지 남긴다.
-        #   시험: controller 에 catalog 가 미마운트인데 아무 경고 없이 178/1.0 으로
-        #   폴백해, allocatable(214)과 /capacity(178)가 어긋난 것을 아무도 몰랐다.
+        # 읽기 실패 시 대체값과 원인을 경고로 남김 (/capacity 와 실제 광고가 어긋나는 것을 알 수 있게 함)
         global _CAT_WARNED
         if not _CAT_WARNED:
             _CAT_WARNED = True
@@ -265,8 +257,7 @@ def _capacity_response():
     try:
         tenants = loop_api._feeder.status().get("tenants", {})
     except Exception as e:
-        # 조용한 폴백 금지 — 이게 비면 allocated_lsu·slices 가 0 으로
-        #   보고되어 "아무도 안 쓰는 중"처럼 보인다. 실제 배치와 어긋난다.
+        # 읽기 실패 시 경고 — 비어 있으면 allocated_lsu · slices 가 0 으로 보고되어 실제 배치와 어긋남
         global _FEEDER_WARNED
         if not _FEEDER_WARNED:
             _FEEDER_WARNED = True
@@ -278,13 +269,11 @@ def _capacity_response():
     ratio = round(allocated / phys_lsu, 3) if phys_lsu else 0.0
     shm = _shm
     mem_cap_mb = getattr(shm, "physical_mem_mb", 97887)
-    # mem_mb — Allocate 의 sliceSpec() 과 같은 식으로 파생:
-    #   virtualMemMB = MemoryMB × units ÷ advertised (정수 나눗셈, plugin.go:253).
-    #   units = round(ratio × physical). 실주입값(BLESS_MEM_QUOTA_MB)과 같은 산식.
-    # time_ratio=적용값(기존 의미 유지) 옆에 contract_time_ratio=
-    #   계약값(등록 시점 몫). ④·적응형이 내린 값과 계약을 구분해 내보낸다 —
-    #   고착값이 계약처럼 외부 스케줄링 계층·외부 모니터링 계층에 나가던 것의 노출 분리.
-    #   36장 규격 갱신 제안 대상(신설 필드).
+    # mem_mb — Allocate 의 sliceSpec() 과 같은 식으로 계산:
+    #   virtualMemMB = MemoryMB × units ÷ advertised (정수 나눗셈)
+    #   units = round(ratio × physical). 실제 주입값(BLESS_MEM_QUOTA_MB)과 같은 산식
+    # time_ratio(적용값) 옆에 contract_time_ratio(계약값, 등록 시점 몫)를 함께 노출함
+    #   (간섭 제어 · 적응형이 조정한 값과 계약값을 구분)
     slices = [{"tenant": k, "compute_pct": round(v.get("ratio", 0) * 100, 1),
                "time_ratio": round(v.get("ratio", 0), 3),
                "contract_time_ratio": round(v.get("contract", v.get("ratio", 0)), 3),
@@ -302,10 +291,9 @@ def _capacity_response():
                          "allocation_ratio": ratio, "lsu_measured": measured},
             "memory": {"capacity_mb": getattr(shm, "physical_mem_mb", 97887),
                        "quota_divisor": "advertised_lsu",
-                       # LSU당 메모리(MB) = capacity ÷ advertised.
-                       #   스케줄러가 `모델 VRAM ÷ 이 값`으로 최소 LSU 를 스스로
-                       #   계산한다(소형 요청 하한 — 추정치를 규격에 박지 않고
-                       #   산식 입력을 낸다). 배율이 바뀌면 자동으로 따라간다.
+                       # LSU당 메모리(MB) = capacity ÷ advertised
+                       #   스케줄러가 `모델 VRAM ÷ 이 값` 으로 최소 LSU 를 계산할 수 있게 산식 입력을 제공함
+                       #   배율이 바뀌면 자동으로 반영됨
                        "mb_per_lsu": (round(mem_cap_mb / adv_lsu, 1)
                                       if adv_lsu else None)},
             "slices": slices,
@@ -320,15 +308,12 @@ def _capacity_response():
 
 
 # ── /metrics — Prometheus text exposition ──────────────────────
-# 이름·라벨은 A-4(docs/interface/A4_orchestro_metrics_events.md)·v1.3 38장·
-# 스텁(integration_demo/orchestro_stub/kraken_exporter.py)을 승계한다. 새로 짓지 않는다.
+# 지표 이름 · 라벨은 연동 규격(A-4)을 따름
 #
-# 내보내지 않는 것 (없는 값을 0 으로 채우지 않는다):
-#   - kraken_slice_retention_ratio — ④(closed_loop) 미가동 시 값이 없다. ④는 독립
-#     CLI 라 controller 로 값이 오지 않는다(배선 자체가 없음). 부재로 둔다.
-#   - kraken_remote_* — RemotePool CR 이 없거나 조회 실패면 부재로 둔다.
-#   - slice 의 pod·class 라벨 — watcher 선기록(podref/class)이 없으면 그 라벨을
-#     뺀다(빈 문자열 금지).
+# 내보내지 않는 것 (값이 없으면 0 으로 채우지 않음):
+#   - kraken_slice_retention_ratio — 간섭 제어(closed_loop)가 보고한 값만 노출
+#   - kraken_remote_* — RemotePool CR 이 없거나 조회 실패 시 생략
+#   - slice 의 pod · class 라벨 — watcher 기록(podref/class)이 없으면 라벨 생략 (빈 문자열 사용 안 함)
 _REMOTE_WARNED = False
 
 
@@ -337,10 +322,10 @@ def _prom_escape(v):
 
 
 def _slice_extra(tenant_id):
-    """<sockDir>/<devID>/{class,podref} — watcher 선기록.
+    """<sockDir>/<devID>/{class,podref} — watcher 가 미리 기록한 정보.
 
-    controller 는 파드명을 모른다(feeder 는 devID 만 앎). watcher 가 hostPath 에
-    남긴 podref("<ns>/<name>/<container>")를 읽어 pod 라벨을 채운다. 없으면 뺀다.
+    controller 는 파드명을 알 수 없으므로(feeder 는 devID 만 보유) watcher 가 hostPath 에
+    남긴 podref("<ns>/<name>/<container>")로 pod 라벨을 채움. 없으면 생략.
     """
     base = os.environ.get("KRAKEN_BLESS_SOCK_DIR", "/var/lib/kraken/socks")
     cls, pod = "", ""
@@ -363,9 +348,9 @@ _NPU_CACHE = {"t": 0.0, "v": None}
 
 
 def _npu_available():
-    """npu 가용 코어 — 하드코딩 8(지적)을 노드 allocatable
-    (plugin 동적 광고와 같은 소스)로 대체. 조회 실패 시 None — 지어내지 않는다.
-    10s 캐시(플러그인 광고 갱신 주기 대비 충분히 짧고, /capacity 폴링 부하 차단)."""
+    """NPU 가용 코어 — 노드 allocatable(플러그인 동적 광고와 같은 소스)에서 조회.
+
+    조회 실패 시 None. 10s 캐시 (플러그인 광고 갱신 주기보다 짧고 /capacity 폴링 부하를 줄임)."""
     import ssl
     import urllib.request
     now = time.time()
@@ -392,8 +377,9 @@ def _npu_available():
 
 
 def _remote_pools():
-    """RemotePool CR 목록 — SA 토큰으로 API 직독(스텁의 kubectl 대체, RBAC).
-    실패·부재 시 None — 호출자는 kraken_remote_* 를 내보내지 않는다."""
+    """RemotePool CR 목록 — ServiceAccount 토큰으로 API 직접 조회 (RBAC 필요).
+
+    실패 · 부재 시 None — 호출자는 kraken_remote_* 를 내보내지 않음."""
     import ssl
     import urllib.request
     sa = "/var/run/secrets/kubernetes.io/serviceaccount"
@@ -426,8 +412,8 @@ def _metrics_response():
     L = 'node="%s",device="%s",location="local"' % (node, _prom_escape(d["uuid"]))
     ratio = c["allocation_ratio"]
     hint = d["interference_hint"]
-    # zone 판정 주체 = 이 exporter. 임계는 /capacity interference_hint 와 동일 상수
-    # (<1.00 무간섭 / 1.00~1.40 전이 / >=1.40 간섭). 스텁 render() 승계.
+    # zone 판정 — 임계는 /capacity interference_hint 와 같은 상수
+    #   (<1.00 무간섭 / 1.00~1.40 전이 / >=1.40 간섭)
     zone = 2 if ratio >= hint["interference_above"] else (
         1 if ratio >= hint["no_interference_below"] else 0)
 
@@ -435,7 +421,7 @@ def _metrics_response():
 
     def fam(name, help_, series):
         if not series:
-            return                      # 계열 자체가 비면 HELP/TYPE 도 내지 않는다
+            return                      # 계열이 비면 HELP/TYPE 도 생략
         out.append("# HELP %s %s" % (name, help_))
         out.append("# TYPE %s gauge" % name)
         out.extend(series)
@@ -465,14 +451,12 @@ def _metrics_response():
         pct_s.append("kraken_slice_compute_pct{%s} %s" % (SL, s["compute_pct"]))
         mem_s.append("kraken_slice_mem_mb{%s} %s" % (SL, s["mem_mb"]))
         tr_s.append("kraken_slice_time_ratio{%s} %s" % (SL, s["time_ratio"]))
-        # 계약값 — time_ratio(적용값)의 기존 의미는 그대로 두고
-        # 새 계열로 분리(38장 갱신 제안). 이름은 kraken_slice_* 규칙 승계.
+        # 계약값 — time_ratio(적용값)의 의미는 유지하고 별도 계열로 분리함
         if "contract_time_ratio" in s:
             ctr_s.append("kraken_slice_contract_time_ratio{%s} %s"
                          % (SL, s["contract_time_ratio"]))
         armed_s.append("kraken_slice_armed{%s} %s" % (SL, 1 if s["armed"] else 0))
-        # mode 값 = feeder 의 슬라이스 실상태(armed/released). 38장의 relaxed|strict|off
-        # 는 슬라이스 단위 실체가 없어 쓰지 않는다(38장 갱신 제안).
+        # mode 값 = feeder 의 슬라이스 상태(armed / released)
         mode_s.append('kraken_slice_control_mode{%s,mode="%s"} 1'
                       % (SL, "armed" if s["armed"] else "released"))
     fam("kraken_slice_compute_pct", "슬라이스 연산 몫(%)", pct_s)
@@ -483,9 +467,8 @@ def _metrics_response():
     fam("kraken_slice_armed", "1=제어 걸림(armed) 0=풀림(released)", armed_s)
     fam("kraken_slice_control_mode", "슬라이스 제어 상태(mode=armed|released)", mode_s)
 
-    # ④ 유지율 — loop_api RETENTION 저장소(④가 보고한 것만).
-    #   신호 없는 슬라이스는 계열 자체를 내지 않는다(0 채움 금지 — 규칙).
-    #   stale(>10s)은 버린다: 죽은 ④의 마지막 값이 신선한 척 나가면 안 된다.
+    # 유지율 — loop_api RETENTION 저장소 (간섭 제어가 보고한 값만)
+    #   신호 없는 슬라이스는 계열을 생략함 (0 채움 안 함). 10초 넘게 갱신되지 않은 값은 제외함
     ret_s = []
     try:
         import loop_api as _la

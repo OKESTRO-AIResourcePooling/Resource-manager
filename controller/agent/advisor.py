@@ -1,18 +1,18 @@
 #!/usr/bin/env python3
-"""AI Agent — 관측 · 해석 · 권고 (K20, 2차년도 범위)
+"""AI Agent — 관측 · 해석 · 권고
 
-**몫·배율·모드를 바꾸지 않는다.** 관측(/metrics·/capacity) → 규칙 판정 → 근거 문장까지다.
-적용 경로는 구조만 두고(Applier, 기본 꺼짐) 이번에는 호출하지 않는다.
+  - 몫 · 배율 · 모드를 변경하지 않음. 관측(/metrics · /capacity) → 규칙 판정 → 근거 문장까지 수행함
+  - 적용 경로는 구조만 두고(Applier, 기본 꺼짐) 호출하지 않음
 
-설계 선:
-  · 판정 = 규칙   — 같은 입력에 같은 답이 나와야 시험·시연에서 쓸 수 있고 근거를 댈 수 있다
-  · 문장 = LLM    — 생성 실패해도 권고는 템플릿으로 나온다(폴백)
+설계 원칙:
+  · 판정 = 규칙 — 같은 입력에 같은 결과를 내고 근거를 제시할 수 있게 함
+  · 문장 = LLM  — 생성에 실패해도 권고는 템플릿으로 출력됨 (폴백)
 
-입력은 이미 있는 것만 쓴다 — 새 관측 경로를 만들지 않는다(/metrics 11계열, /capacity).
+입력은 기존 관측 경로만 사용함 (/metrics, /capacity).
 
 usage:
   advisor.py --goal throughput            # 1회 판정 후 종료
-  advisor.py --goal latency --watch       # 주기 판정(기본 15s — Prometheus 스크레이프 주기 승계)
+  advisor.py --goal latency --watch       # 주기 판정 (기본 15s — Prometheus 스크레이프 주기)
   advisor.py --goal placement --llm off   # 템플릿만
 """
 import argparse
@@ -23,26 +23,26 @@ import sys
 import time
 import urllib.request
 
-# ── 판정 임계: 전부 실측 출처가 있다. 임의 상수 금지 ──────────
+# ── 판정 임계 (측정 근거가 있는 값만 사용) ──────────
 TH = {
     # 간섭 구역 임계 — /capacity interference_hint 와 같은 값
     "zone_transition": 1.00,
     "zone_contended": 1.40,
-    # 배율 1.35 라이브 기준선: 활용률 76.2%, 개별 유지율 62.6%, p95 1.77x
+    # 배율 1.35 기준선: 활용률 76.2%, 개별 유지율 62.6%, p95 1.77x
     "util_live_pct": 76.2,
     "retention_live": 0.626,
     "p95_ratio_live": 1.77,
-    # ④ 개입 효과(92): 유지율 0.477 → 0.743
+    # 간섭 제어 개입 효과: 유지율 0.477 → 0.743
     "fb_retention_off": 0.477,
     "fb_retention_on": 0.743,
-    # Colocation 이득 — 구 하네스. gpu-node-01 재측정 전
+    # Colocation 이득 — 이전 측정 환경 값 (재측정 전)
     "coloc_gain_2": (0.72, 1.09),
     # 소형 요청 LSU 하한: 배율 1.35에서 30u 실패 추정, 45u 안전
     "lsu_min_safe": 45,
     "lsu_min_fail_est": 30,
 }
 
-# 조절 축 → 적용 등급 (코드 확인분)
+# 조절 축 → 적용 등급
 AXES = {
     "time_share":  ("즉시",   "/feeder/ratios — 임대 기반"),
     "priority":    ("즉시",   "HTTP /priority — 시간 게이트 미연계(C-3)"),
@@ -55,13 +55,12 @@ AXES = {
 }
 
 CTRL = os.environ.get("KRAKEN_CTRL", "http://127.0.0.1:8090")
-# 수집 주기 = Prometheus 전역 기본 스크레이프 주기 15s 승계(스크레이프 예시).
-# 임의 상수가 아니다 — 같은 소스를 같은 주기로 본다.
+# 수집 주기 = Prometheus 기본 스크레이프 주기 15s (같은 소스를 같은 주기로 조회)
 POLL_S = float(os.environ.get("KRAKEN_AGENT_POLL_S", "15"))
 
 
 class ObserveError(Exception):
-    """수집 실패 — 판정을 멈춘다. 옛 상태로 권고하지 않는다."""
+    """수집 실패 — 판정을 중단함. 이전 상태로 권고하지 않음."""
 
 
 def _get(path, parse):
@@ -77,7 +76,7 @@ def _get(path, parse):
 
 
 def parse_metrics(text):
-    """Prometheus text → {계열: [(labels, value)]}. 형식 오류는 수집 실패로 올린다."""
+    """Prometheus text → {계열: [(labels, value)]}. 형식 오류는 수집 실패로 처리함."""
     out = {}
     for ln in text.splitlines():
         ln = ln.strip()
@@ -100,7 +99,7 @@ def parse_metrics(text):
 
 
 def observe():
-    """현재 상태. 값이 없는 항목은 None — 0으로 채우지 않는다(141 규칙)."""
+    """현재 상태. 값이 없는 항목은 None (0 으로 채우지 않음)."""
     m = _get("/metrics", parse_metrics)
     cap = _get("/capacity", json.loads)
     dev = cap["devices"][0]
@@ -114,13 +113,13 @@ def observe():
     for s in dev.get("slices", []):
         slices.append({
             "tenant": s["tenant"],
-            "contract": s.get("contract_time_ratio"),      # 시험
+            "contract": s.get("contract_time_ratio"),      # 계약값
             "applied": s.get("time_ratio"),
             "mem_mb": s.get("mem_mb"),
             "armed": s.get("armed"),
             "lsu_req": round((s.get("time_ratio") or 0) * c["physical_lsu"]),
         })
-    # 지켜줄 작업 선언 — watcher 선기록 class 파일이 /metrics 라벨로 온다
+    # 보호 대상 선언 — watcher 가 기록한 class 파일이 /metrics 라벨로 전달됨
     cls = {}
     for labels, _ in m.get("kraken_slice_compute_pct", []):
         if labels.get("class"):
@@ -142,13 +141,13 @@ def observe():
         "declared": {s["tenant"]: s["class"] for s in slices if s["class"]},
         "has_victim": any(s["class"] == "memory" for s in slices),
         "has_aggressor": any(s["class"] == "compute" for s in slices),
-        # 활용률은 측정값이라 관측으로 얻을 수 없다 — 지어내지 않는다(분모 규약)
+        # 활용률은 측정값이므로 관측으로 얻을 수 없음 — 추정하지 않음
         "utilization_pct": None,
     }
     return st
 
 
-# ── 2부 판정 (규칙) ─────────────────────────────────────────────────────────
+# ── 판정 (규칙) ─────────────────────────────────────────────
 STRATEGIES = {
     "contract":   "계약 준수",
     "throughput": "총량 우선",
@@ -158,7 +157,7 @@ STRATEGIES = {
 
 
 def decide(st, goal):
-    """상태 × 목표 → (전략, 근거 리스트, 조치 리스트). 근거 없으면 계약 준수."""
+    """상태 × 목표 → (전략, 근거 리스트, 조치 리스트). 근거가 없으면 계약 준수."""
     ev, act = [], []
     ar = st["allocation_ratio"]
     zone = st["interference_zone"]
@@ -169,7 +168,7 @@ def decide(st, goal):
         return "contract", ev, act
 
     if goal == "placement":
-        # 우리가 적용할 수 없는 축 — 권고 자체가 산출물(전략 4)
+        # 직접 적용할 수 없는 축 — 권고 자체가 결과물
         if hetero:
             ev.append(("이종 조합 성립",
                        "연산·대역폭 선언이 함께 있음 → Colocation 이득 구간 "
@@ -266,9 +265,9 @@ def decide(st, goal):
     return "contract", ev, act
 
 
-# ── 3부 근거 문장 ───────────────────────────────────────────────────────────
+# ── 근거 문장 ──────────────────────────────────────────────
 def render_template(st, strat, ev, act):
-    """LLM 없이도 나오는 권고 — 이것이 원본이고 LLM은 다듬기만 한다."""
+    """LLM 없이 생성되는 권고 — 기준 출력이며 LLM 은 문장만 다듬음."""
     lines = [
         "[권고] %s (목표 기준 판정)" % STRATEGIES[strat],
         "  상태: 슬라이스 %d개 · 총 할당률 %.3f · 간섭 구역 %s · 배율 %.2f(광고 %d LSU)"
@@ -287,14 +286,14 @@ def render_template(st, strat, ev, act):
 
 
 def render_llm(text, model_dir, threads, cores):
-    """문장만 LLM. 판정은 넘기지 않는다. 실패하면 None → 템플릿이 원본으로 남는다."""
+    """문장만 LLM 으로 생성하고 판정은 넘기지 않음. 실패하면 None → 템플릿이 그대로 사용됨."""
     script = os.path.join(os.path.dirname(os.path.abspath(__file__)), "llm_phrase.py")
     cmd = []
     if cores:
-        cmd += ["taskset", "-c", cores]        # 코어 고정 — 워크로드 발사율 보호
+        cmd += ["taskset", "-c", cores]        # 코어 고정 — 워크로드 영향 최소화
     cmd += [sys.executable, script, "--model", model_dir, "--threads", str(threads)]
     env = dict(os.environ)
-    env["CUDA_VISIBLE_DEVICES"] = ""            # GPU 미사용 강제 — 240 LSU 풀 불간섭
+    env["CUDA_VISIBLE_DEVICES"] = ""            # GPU 사용 안 함 — 자원 풀에 영향 없음
     env["HF_HUB_OFFLINE"] = "1"
     t0 = time.monotonic()
     try:
@@ -308,14 +307,13 @@ def render_llm(text, model_dir, threads, cores):
     return p.stdout.strip(), dt, ""
 
 
-# ── 4부 적용 경로 자리 (구조만 — 호출하지 않는다) ───────────────────────────
+# ── 적용 경로 (구조만 — 호출하지 않음) ───────────────────────────
 class Applier:
-    """적용 자리. **기본 꺼짐이고 이번 시험에서 켜지 않는다.**
+    """적용 단계. 기본 꺼짐.
 
-    나중에 승인 단을 끼울 자리: approve(rec) → apply(rec) 순서가 자연스럽게 들어간다.
-    붙일 때의 전제: 시간 몫 적용은 /feeder/ratios 임대라 **Agent가 죽으면
-    계약값으로 자동 복귀**한다(kill -9 → 2.41s 실측). 그래서 적용을 붙여도 고착이
-    남지 않는다 — 이 전제가 깨지면 적용을 붙이면 안 된다.
+    승인 단계를 추가할 자리: approve(rec) → apply(rec) 순서.
+    전제: 시간 몫 적용은 /feeder/ratios 임대를 사용하므로 Agent 가 중단되면 계약값으로 자동 복귀함.
+    이 전제가 유지될 때만 적용 기능을 추가할 수 있음.
     """
 
     def __init__(self, enabled=False):
@@ -323,16 +321,16 @@ class Applier:
         self.applied = []
 
     def approve(self, rec):
-        """사람 승인 자리 — 미구현(2차년도 범위 밖)."""
+        """사람 승인 단계 — 미구현 (현재 범위는 권고까지)."""
         raise NotImplementedError("승인 단 미구현 — 2차년도는 권고까지다")
 
     def apply(self, rec):
-        """적용 자리 — 미구현. 등급이 '즉시'인 조치만 대상이 된다."""
+        """적용 단계 — 미구현. 적용 등급이 '즉시'인 조치만 대상."""
         raise NotImplementedError("적용 미구현 — 2차년도는 권고까지다")
 
 
 def advise(goal, llm_mode, model_dir, threads, cores):
-    st = observe()                       # 실패하면 ObserveError → 호출자가 멈춘다
+    st = observe()                       # 실패 시 ObserveError → 호출자가 중단
     strat, ev, act = decide(st, goal)
     template = render_template(st, strat, ev, act)
     rec = {"ts": st["ts"], "goal": goal, "strategy": strat,
@@ -371,7 +369,7 @@ def main():
 
     def emit(rec):
         print(rec["text"], flush=True)
-        if lg:                            # 판정 이력 — 언제 무엇을 왜 권고했는지
+        if lg:                            # 판정 이력 — 권고 시점 · 내용 · 근거
             lg.write(json.dumps(rec, ensure_ascii=False) + "\n")
             lg.flush()
 
@@ -379,7 +377,7 @@ def main():
         try:
             emit(advise(a.goal, a.llm, a.model, a.threads, a.cores))
         except ObserveError as e:
-            # [T-5] 조용히 넘기지 않는다. 옛 상태로 권고하지도 않는다.
+            # 수집 실패 시 권고를 중단함 (이전 상태로 권고하지 않음)
             msg = "[권고 중단] 관측 수집 실패: %s — 판정하지 않는다(옛 상태로 권고 금지)" % e
             print(msg, flush=True)
             if lg:
