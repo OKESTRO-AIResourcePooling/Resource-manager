@@ -34,9 +34,29 @@ RATIO_LEASE_DEFAULT_S = float(os.environ.get("KRAKEN_RATIO_LEASE_S", "3.0"))
 RATIO_LEASE_S = float(os.environ.get("KRAKEN_RATIO_LEASE_S", "3.0"))
 DEFAULT_ENV_SCALE = 1.0   # in-envelope Σ=TICK. 완화값(1.6 등)은 옵션
 
-# 봉투 정책: strict = Σ(등록 ratio) ≤ 1.0 강제 (기본)
-# relaxed_hetero / capped_hetero = 이종 페어 완화 규약에서만 Σ > 1 등록 허용
-#   (피해자 t=1.0 은 게이트 미무장이 정상 경로 — budgets() 의 in-envelope 불변식은 armed 집합에만 적용됨)
+# 자원 종류별 봉투 — GPU 와 NPU 는 서로 다른 장치이므로 Σratio 를 따로 계산함.
+#   한 봉투로 합치면 NPU 테넌트가 추가되는 순간 GPU 테넌트의 몫이 max(1,Σ) 정규화로 줄어듦
+#   "gpu" 가 아닌 자원은 resource 문자열이 같은 테넌트끼리 Σ 를 계산함(예: "npu:qwen")
+#   NPU 봉투 크기: 요청 게이트는 처리기(worker) 여러 개가 동시에 요청을 실행하므로 1틱에 사용할 수 있는
+#   실행 시간이 실제 경과 시간보다 큼. 기본 3.0(처리기 4개 기준, 100 ms 당 300,000 μs)
+def _npu_pool_scale():
+    raw = os.environ.get("KRAKEN_NPU_POOL_SCALE", "3.0")
+    try:
+        v = float(raw)
+        if v > 0:
+            return v
+    except ValueError:
+        pass
+    print(f"[feeder][경고] KRAKEN_NPU_POOL_SCALE={raw!r} 를 해석할 수 없다(양수) → 3.0 사용", flush=True)
+    return 3.0
+
+
+NPU_POOL_SCALE = _npu_pool_scale()
+
+# 봉투 정책: strict = Σ(등록 ratio) ≤ 1.0 강제
+# relaxed_hetero/capped_hetero = 이종 조합 완화 규약에서만 Σ>1 등록 허용
+# (보호 대상은 게이트를 걸지 않는 것이 정상 경로이며, budgets() 의 봉투 불변식은
+# 무장된 테넌트에만 적용됨)
 ENV_POLICIES = ("strict", "relaxed_hetero", "capped_hetero")
 
 # ── 유휴 몫 재분배 ─────────────────────────────────────────────────
@@ -303,8 +323,9 @@ class TimeCreditFeeder:
         relaxed / capped 정책에서는 Σt > 1 이 정상(피해자 t=1.0 미무장 경로)이므로 경고하지 않음.
         """
         with self._lock:
+            # 봉투는 자원 종류별임(budgets) — 다른 자원의 몫은 합산하지 않음
             others = sum(t["ratio"] for n, t in self._tenants.items()
-                         if n != name)
+                         if n != name and t.get("resource", "gpu") == str(resource))
             if (self._env_policy == "strict"
                     and others + float(time_ratio) > 1.0 + 1e-9):
                 self._history.append(
@@ -484,15 +505,32 @@ class TimeCreditFeeder:
         """
         with self._lock:
             w = getattr(self, "_weights", {})
-            armed = {n: t for n, t in self._tenants.items() if t["armed"]}
+            # 자원 종류별 봉투 — "gpu" 가 아닌 자원은 같은 resource 끼리 따로 계산함
+            #   (GPU 테넌트만 있으면 아래 GPU 경로의 결과는 달라지지 않음)
+            other = {}
+            for n, t in self._tenants.items():
+                if t["armed"] and t.get("resource", "gpu") != "gpu":
+                    other.setdefault(t["resource"], {})[n] = t
+            obud = {}
+            for res, grp in other.items():
+                oeff = {n: self._apply_weight(t["ratio"], w.get(n, 1.0)) for n, t in grp.items()}
+                otot = sum(oeff.values())
+                if otot <= 0:
+                    continue
+                opool = TICK_S * 1e6 * NPU_POOL_SCALE
+                for n in grp:
+                    obud[n] = max(1, int(opool * oeff[n] / max(1.0, otot)))
+            armed = {n: t for n, t in self._tenants.items()
+                     if t["armed"] and t.get("resource", "gpu") == "gpu"}
             eff = {n: self._apply_weight(t["ratio"], w.get(n, 1.0))
                    for n, t in armed.items()}
             tot = sum(eff.values())
             if tot <= 0:
-                return {}
+                return obud
             pool = TICK_S * 1e6 * self._env_scale
             denom = max(1.0, tot)
             base = {n: max(1, int(pool * eff[n] / denom)) for n in armed}
+            base.update(obud)
             if not REDIST_ON or denom > 1.0:
                 # 꺼짐이거나 Σ > 1(남는 몫 없음) → 기존 동작
                 return base
@@ -504,6 +542,7 @@ class TimeCreditFeeder:
                 self._apply_weight(t.get("contract", t["ratio"]), w.get(n, 1.0))
                 for n, t in self._tenants.items()
                 if not t["armed"] and t.get("resource", "gpu") == "gpu")
+            # 재분배는 GPU 봉투 안에서만 적용함(NPU 게이트는 자체적으로 work-conserving)
             extra = self._redistribute(armed, eff, tot, pool, reserved)
             if not extra:
                 return base
@@ -748,14 +787,24 @@ class TimeCreditFeeder:
                             cr["g"] += b      # 실제로 전송한 충전만 집계함
                     if REDIST_ON:
                         self._granted[name] = self._granted.get(name, 0) + b
-            if REDIST_ON and bud and self._redist_probe_due:
+            # 아래 세 가지는 libbless(GPU) 테넌트 전용임. NPU 게이트 테넌트에는 보내지 않음:
+            #   (ㄱ) time_stats 프로브마다 게이트 로그가 늘어남
+            #   (ㄴ) CTLCHECK 는 커널 미증가를 미적용으로 판정하나, 요청이 없는 NPU 테넌트에서는 정상임
+            #   (ㄷ) peer_idle 은 게이트가 지원하지 않는 명령임
+            gbud = self._gpu_names(bud)
+            if REDIST_ON and gbud and self._redist_probe_due:
                 self._redist_probe_due = False
-                self._redist_probe(list(bud))
-            if CTLCHECK_ON and bud:
-                self._ctlcheck(list(bud))
-            if TIME_WC_ON and len(bud) >= 2:
-                self._wc_push(list(bud))
+                self._redist_probe(gbud)
+            if CTLCHECK_ON and gbud:
+                self._ctlcheck(gbud)
+            if TIME_WC_ON and len(gbud) >= 2:
+                self._wc_push(gbud)
             self._sleep(TICK_S)
+
+    def _gpu_names(self, names):
+        with self._lock:
+            return [n for n in names
+                    if self._tenants.get(n, {}).get("resource", "gpu") == "gpu"]
 
     # ---- WC peer 유휴 신호 ----
     def _wc_push(self, names):
@@ -879,9 +928,14 @@ class TimeCreditFeeder:
             self._last_sample[name] = (st[0], st[1], now)
             if prev:
                 deltas[name] = st[0] - prev[0]
-        tot = sum(deltas.values())
-        share = ({n: round(d / tot, 4) for n, d in deltas.items()}
-                 if tot > 0 else {})
+        # 점유 비율은 같은 자원 안에서만 의미가 있음 — GPU 시간과 NPU 시간을 합산하지 않음
+        rtot = {}
+        for n, d in deltas.items():
+            r = tenants[n].get("resource", "gpu")
+            rtot[r] = rtot.get(r, 0) + d
+        share = {n: round(d / rtot[tenants[n].get("resource", "gpu")], 4)
+                 for n, d in deltas.items()
+                 if rtot[tenants[n].get("resource", "gpu")] > 0}
         # 게이트 대기 신호 — 적응형 슬라이싱이 예산 부족과 예산 과다를
         #   구분하는 두 번째 축(사용률만으로는 구분할 수 없음)
         gate, gate_us = {}, {}
@@ -906,8 +960,13 @@ class TimeCreditFeeder:
                            "resource": t.get("resource", "gpu")}
                        for n, t in self._tenants.items()}
             hist = list(self._history[-20:])
-        tot = max(1.0, sum(t["ratio"] for t in tenants.values() if t["armed"]))
+        # 목표 지분은 같은 자원 봉투 안에서 계산함
+        rtot = {}
+        for t in tenants.values():
+            if t["armed"]:
+                rtot[t["resource"]] = rtot.get(t["resource"], 0.0) + t["ratio"]
         for n, t in tenants.items():
+            tot = max(1.0, rtot.get(t["resource"], 0.0))
             t["target_share"] = round(t["ratio"] / tot, 4) if t["armed"] else None
         with self._lock:
             lease = {n: {"contract": self._tenants.get(n, {}).get("contract"),
@@ -919,6 +978,7 @@ class TimeCreditFeeder:
             restore_total = self._lease_restore_total
         return {"tick_ms": TICK_S * 1000, "env_scale": self._env_scale,
                 "time_wc": TIME_WC_ON,      # 유휴 편승 신호 전송 여부(파드 쪽은 env BLESS_TIME_WC)
+                "npu_pool_scale": NPU_POOL_SCALE,
                 "ratio_lease": lease, "lease_restores": restores,
                 "lease_restore_total": restore_total,
                 "lease_default_s": RATIO_LEASE_DEFAULT_S,

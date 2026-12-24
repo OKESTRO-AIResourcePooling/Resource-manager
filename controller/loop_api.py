@@ -118,8 +118,10 @@ def handle_get(h, path):
     elif path == "/priority/status":
         h._send_json(_priority.status())
     elif path == "/scanner/stderr":
-        # libbless stderr 신호 — 호출 시에만 수집 (주기 관측용)
-        out, tenants = {}, _feeder.status().get("tenants", {})
+        # libbless stderr 신호 — 호출 시에만 수집함(주기 관측용, 고빈도 아님).
+        # libbless 를 사용하는 GPU 테넌트에만 해당함
+        out, tenants = {}, {n: t for n, t in _feeder.status().get("tenants", {}).items()
+                            if t.get("resource", "gpu") == "gpu"}
         for name, t in tenants.items():
             r = _stderr.collect(name, t.get("sock"))
             if r is not None:
@@ -231,8 +233,11 @@ def handle_post(h, path, body):
             _priority.set_priority(body["tenant"], body["class"])
             h._send_json({"ok": True})
         elif path == "/urgent":                    # 선점 (상태 — clear 까지)
-            others = [t for t in _feeder.status()["tenants"]
-                      if t != body["tenant"]]
+            # 같은 자원을 사용하는 테넌트에게만 양보를 요청함
+            ten = _feeder.status()["tenants"]
+            res = ten.get(body["tenant"], {}).get("resource", "gpu")
+            others = [t for t, v in ten.items()
+                      if t != body["tenant"] and v.get("resource", "gpu") == res]
             sent = _priority.urgent(body["tenant"], others)
             h._send_json({"ok": True, "pending_sent": sent})
         elif path == "/urgent_clear":              # 선점 해제

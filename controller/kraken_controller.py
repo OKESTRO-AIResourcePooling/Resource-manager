@@ -265,6 +265,10 @@ def _capacity_response():
                   f"→ tenants={{}} 폴백. /capacity 의 allocated_lsu·slices 가 "
                   f"실제 배치와 어긋난다.", flush=True)
         tenants = {}
+    # NPU 요청 게이트의 테넌트도 같은 feeder 에 등록됨(resource "npu:<모델>").
+    #   GPU 할당량 · GPU 슬라이스 집계에서는 제외함
+    npu_tenants = {k: v for k, v in tenants.items() if v.get("resource", "gpu") != "gpu"}
+    tenants = {k: v for k, v in tenants.items() if v.get("resource", "gpu") == "gpu"}
     allocated = sum(round(v.get("ratio", 0) * phys_lsu) for v in tenants.values())
     ratio = round(allocated / phys_lsu, 3) if phys_lsu else 0.0
     shm = _shm
@@ -303,7 +307,13 @@ def _capacity_response():
         }],
         "npu": {"available_cores": _npu_available(),
                 "request_rule": {"allowed_blocks": [1, 2, 4, 8], "alignment": "power_of_two_contiguous"},
-                "lsu_measured": False},
+                "lsu_measured": False,
+                # 요청 게이트(시간 공유)로 나눠 사용하는 테넌트 — 몫은 슬롯 수 ÷ 10
+                "time_shares": [{"tenant": k, "model": v["resource"].partition(":")[2] or None,
+                                 "time_ratio": round(v.get("ratio", 0), 3),
+                                 "contract_time_ratio": round(v.get("contract", v.get("ratio", 0)), 3),
+                                 "armed": v.get("armed", False)}
+                                for k, v in npu_tenants.items()]},
     }
 
 
