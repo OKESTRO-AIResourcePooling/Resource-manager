@@ -166,6 +166,27 @@ def _send(sock_path, msg):
 _LOG_TAILS = (4096, 65536)
 
 
+# 테넌트 통계 로그의 상한(하루 약 10 MB 증가). 초과 시 마지막 줄만 남기고 비움
+#   (libbless 는 append 로 열어 두므로 이어서 기록됨)
+FEED_LOG_MAX = 4 * 1024 * 1024
+
+
+def _trim_log(path, limit=None):
+    """상한을 넘었으면 마지막의 온전한 줄들(끝 4 KB)만 남김. 반환: 줄인 뒤 크기 또는 None(변경 없음)."""
+    try:
+        if os.path.getsize(path) <= (FEED_LOG_MAX if limit is None else limit):
+            return None
+        with open(path, "rb") as f:
+            f.seek(-4096, os.SEEK_END)
+            tail = f.read().split(b"\n", 1)[1]          # 앞의 잘린 줄은 버림
+        os.truncate(path, 0)
+        with open(path, "ab") as f:                     # 그 사이 libbless 가 추가한 줄은 뒤에 이어짐
+            f.write(tail)
+        return os.path.getsize(path)
+    except (OSError, IndexError):
+        return None
+
+
 def _tail_search(logpath, finder):
     """파일 끝에서부터 넓혀 가며 finder(text) 가 None 이 아닌 값을 반환할 때까지 읽음."""
     with open(logpath, "rb") as f:
@@ -821,6 +842,13 @@ class TimeCreditFeeder:
         with self._lock:
             ts = {n: self._tenants[n] for n in names if n in self._tenants}
         for n, t in ts.items():
+            with self._send_lock:                 # 로그 상한 처리 — 크레딧 회계의 위치 기준도 함께 조정함
+                sz = _trim_log(t["log"])
+                if sz is not None:
+                    if t.get("cr") is not None:
+                        t["cr"]["probe_size"] = min(t["cr"]["probe_size"], sz)
+                        t["cr"]["off0"] = 0 if t["cr"]["T0"] is None else t["cr"]["off0"]
+                    getattr(self, "_wc_size", {}).pop(n, None)
             self._probe(t)
 
     def ctlcheck_status(self):
