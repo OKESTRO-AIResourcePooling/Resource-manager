@@ -882,9 +882,9 @@ class TimeCreditFeeder:
         tot = sum(deltas.values())
         share = ({n: round(d / tot, 4) for n, d in deltas.items()}
                  if tot > 0 else {})
-        # 게이트 대기 신호 — 적응형 슬라이싱이 '예산 부족'과 '예산 과다'를 구분하는 두 번째 축
-        #   (사용률만으로는 구분 불가)
-        gate = {}
+        # 게이트 대기 신호 — 적응형 슬라이싱이 예산 부족과 예산 과다를
+        #   구분하는 두 번째 축(사용률만으로는 구분할 수 없음)
+        gate, gate_us = {}, {}
         for name, t in tenants.items():
             g = read_gate_stats(t["log"])
             if g is None:
@@ -893,8 +893,9 @@ class TimeCreditFeeder:
             self._last_gate[name] = g
             if prev:
                 gate[name] = g[0] - prev[0]      # 구간 내 전환 횟수 증가분
+                gate_us[name] = g[1] - prev[1]   # 구간 내 게이트 대기 시간(μs)
         return {"charged_delta_us": deltas, "observed_share": share,
-                "gate_wait": gate}
+                "gate_wait": gate, "gate_wait_us": gate_us}
 
     def status(self):
         with self._lock:
