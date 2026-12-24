@@ -143,22 +143,46 @@ def _send(sock_path, msg):
         return False
 
 
+# ── 로그 읽기: 끝에서부터 ───────────────────────────────────────
+#   테넌트 로그(feed.log)에는 time_stats · gate_stats 응답이 계속 추가됨. 충전 루프(10 ms)가
+#   파일 크기의 영향을 받지 않도록 끝 4 KB → 64 KB → 전체 순으로 넓혀 가며 마지막 일치를 찾음.
+#   마지막 줄만 필요하므로 결과는 전체를 읽은 것과 같음
+_LOG_TAILS = (4096, 65536)
+
+
+def _tail_search(logpath, finder):
+    """파일 끝에서부터 넓혀 가며 finder(text) 가 None 이 아닌 값을 반환할 때까지 읽음."""
+    with open(logpath, "rb") as f:
+        f.seek(0, os.SEEK_END)
+        size = f.tell()
+        for tail in _LOG_TAILS + (size,):
+            n = min(size, tail)
+            f.seek(size - n)
+            got = finder(f.read(n).decode("utf-8", "replace"))
+            if got is not None or n >= size:
+                return got
+    return None
+
+
 def read_gate_stats(logpath):
     """libbless gate_stats 출력 줄 파싱.
 
     형식: "gate_count=<n> gate_total_us=<us> gate_max_us=<us>"
-    BLESS_GATE_METRICS 가 꺼져 있으면 줄이 없으므로 None 반환 (정상)."""
+    BLESS_GATE_METRICS 가 꺼져 있으면 줄이 없어 None 을 반환함(정상)."""
+    def _find(txt):
+        last = None
+        for line in txt.splitlines():
+            # 첫 줄은 잘려 있을 수 있으므로 줄 머리가 맞는 것만 사용함
+            if line.startswith("gate_count=") and "gate_max_us=" in line:
+                last = line
+        return last
     try:
-        with open(logpath) as f:
-            last = None
-            for line in f:
-                if line.startswith("gate_count="):
-                    last = line
-            if not last:
-                return None
-            kv = dict(p.split("=", 1) for p in last.split())
-            return (int(kv["gate_count"]), int(kv["gate_total_us"]),
-                    int(kv["gate_max_us"]))
+        last = _tail_search(logpath, _find)
+        if not last:
+            return None
+        kv = dict(p.split("=", 1) for p in last.split())
+        return (int(kv["gate_count"]), int(kv["gate_total_us"]),
+                int(kv["gate_max_us"]))
     except Exception:
         return None
 
@@ -172,14 +196,19 @@ def read_gate_stats(logpath):
 #      total_time_us 는 같은 실행 시간을 더함)
 
 
+_TS_RE = re.compile(r"total=(-?\d+) kernels=(\d+)")
+
+
 def read_time_stats(logpath):
-    """테넌트 stderr 로그의 마지막 'total=<μs> kernels=<n>'."""
+    """테넌트 stderr 로그의 마지막 'total=<μs> kernels=<n>'.
+    끝에서부터 읽음(_tail_search)."""
+    def _find(txt):
+        m = _TS_RE.findall(txt)
+        return (int(m[-1][0]), int(m[-1][1])) if m else None
     try:
-        txt = open(logpath).read()
+        return _tail_search(logpath, _find)
     except OSError:
         return None
-    m = re.findall(r"total=(-?\d+) kernels=(\d+)", txt)
-    return (int(m[-1][0]), int(m[-1][1])) if m else None
 
 
 class TimeCreditFeeder:
