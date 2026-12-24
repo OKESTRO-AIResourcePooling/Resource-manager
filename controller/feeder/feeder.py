@@ -53,6 +53,22 @@ REDIST_DWELL = int(os.environ.get("KRAKEN_REDIST_DWELL", "10"))
 #     25 tick = 250ms → 허용 여유 4%, HOLD 5 회 기준 1.25s 만에 전환
 REDIST_EVAL_TICKS = int(os.environ.get("KRAKEN_REDIST_EVAL_TICKS", "25"))
 
+# 추가 사용 의사의 판정 방식
+#   credit(기본) = 실제 크레딧 잔량. 무장 시 libbless 크레딧을 0 으로 맞추므로(time_credit 0)
+#                  이후 잔량 = 보낸 충전량 − 청구 증가분. 잔량이 한 틱 분 이하이면 추가 사용 의사가 있는 것으로,
+#                  결정 지평만큼 쌓이면 여유가 있는 것으로 판정함(그 사이에서는 유지)
+#   slack        = 첫 관측을 기준점으로 한 상대 잔량 + HOLD/DWELL(비교용)
+#                  기준점에 따라 잔량이 어긋날 수 있고, 청구가 한 평가주기 늦게 반영되어 진동할 수 있음
+def _redist_signal():
+    v = os.environ.get("KRAKEN_REDIST_SIGNAL", "credit")
+    if v not in ("credit", "slack"):
+        print(f"[feeder][경고] KRAKEN_REDIST_SIGNAL={v!r} 는 모르는 값이다(credit|slack) → credit 사용", flush=True)
+        return "credit"
+    return v
+
+
+REDIST_SIGNAL = _redist_signal()
+
 
 # ── 제어 적용 여부 탐지 ─────────────────────────────────────────
 #   소켓이 살아 있고 feeder 에 armed 로 등록돼도 제어가 실제로 걸렸다는 보장은 없음
@@ -238,7 +254,9 @@ class TimeCreditFeeder:
         #   (계약값은 여기 저장하지 않음 — 기준은 t["contract"] 하나)
         self._ratio_lease = {}
         self._lease_restores = []       # 복귀 이력 최근분 (관측 가능성)
-        self._lease_restore_total = 0   # 복귀 누적 카운터
+        self._lease_restore_total = 0   # 복귀 누적 횟수
+        # 테넌트 소켓 전송 순서를 직렬화하는 잠금(충전 · 무장 · 프로브) — 크레딧 회계용
+        self._send_lock = threading.Lock()
         self._env_scale = float(env_scale)
         self._env_policy = "strict"   # 기본값 = strict
         self._send = send_fn
@@ -314,11 +332,28 @@ class TimeCreditFeeder:
         with self._lock:
             t = self._tenants[name]
             t["armed"] = True
-        self._send(t["sock"], "time_mode 1")
-        self._send(t["sock"], "time_credit 0")
-        # 급함 등급의 크레딧 대출 한도 = 충전 1주기분
-        #   libbless 코드 기본값과 같은 값을 명시적으로 전달해 양쪽 값을 일치시킴
-        self._send(t["sock"], "urgent_limit %d" % int(TICK_S * 1e6))
+        track = (REDIST_ON and REDIST_SIGNAL == "credit"
+                 and t.get("resource", "gpu") == "gpu")
+        # 크레딧 회계의 기준 — `time_credit 0` 과 충전(time_add) 집계의 순서가 어긋나지 않도록
+        #   전송 순서를 잠금으로 직렬화함(_run 의 충전 · 프로브와 같은 잠금)
+        with self._send_lock:
+            off0 = 0
+            if track:
+                try:
+                    off0 = os.path.getsize(t["log"])
+                except OSError:
+                    off0 = 0          # 로그가 아직 없으면 처음부터 무장 이후 구간임
+            self._send(t["sock"], "time_mode 1")
+            self._send(t["sock"], "time_credit 0")
+            # 긴급 등급의 크레딧 대출 한도 = 충전 1주기분.
+            #   libbless 기본값과 같은 값을 명시적으로 전달해 두 설정이 일치하도록 함
+            self._send(t["sock"], "urgent_limit %d" % int(TICK_S * 1e6))
+            if track:
+                # 크레딧을 0 으로 맞춘 직후의 청구 누계(T0)를 로그에 남김 — 무장 뒤 첫 줄이 기준임
+                self._send(t["sock"], "time_stats")
+                t["cr"] = {"off0": off0, "T0": None, "g": 0, "g_probe": 0,
+                           "probe_size": off0, "prev_total": None, "credit": None,
+                           "t_arm": time.time()}
 
     def release(self, name):
         """게이트 해제 = unlimited (gate_off: time_credit -1)."""
@@ -326,6 +361,7 @@ class TimeCreditFeeder:
             t = self._tenants.get(name)
             if t:
                 t["armed"] = False
+                t.pop("cr", None)     # 무제한 상태에서는 크레딧 회계가 성립하지 않음 — 재무장 시 다시 설정함
         if t:
             self._send(t["sock"], "time_credit -1")
 
@@ -473,7 +509,41 @@ class TimeCreditFeeder:
         win = max(1, REDIST_EVAL_TICKS)
         # streak / hungry 를 궤적에 함께 기록 — 전환되지 않은 이유(streak 초기화)를 확인할 수 있게 함
         want, slack_us, allow_us, dbg = [], {}, {}, {}
-        for n, t in armed.items():
+        cap_us = 0
+        for n, t in (armed.items() if REDIST_SIGNAL == "credit" else ()):
+            # 실제 크레딧 잔량으로 판정함(REDIST_SIGNAL 참조)
+            state = self._redist_state.setdefault(
+                n, {"hungry": False, "streak": 0, "since": 0.0})
+            per_tick = pool * eff[n]
+            low = per_tick * REDIST_HUNGRY_FRAC          # 하한: 한 틱 분 충전량
+            ev = self._credit_eval(n, t)
+            if ev is None:
+                state["hungry"] = False
+                dbg[n] = {"streak": 0, "hungry": False, "cur": False, "credit": None}
+                continue
+            c, dc, inflight, fresh = ev
+            # 상한 = 결정 지평(cap)만큼 쌓인 상태. 단, 가산분 없이 연속 실행할 때 제어 지연(평가주기 2회)
+            #   동안 소모되는 양보다 크게 둠 — 작으면 가산분을 회수하자마자 소진되어 작업이 멈춤
+            high = max(per_tick * REDIST_CAP_TICKS,
+                       2 * REDIST_EVAL_TICKS * (pool - per_tick) + low)
+            if fresh:
+                if not state["hungry"]:
+                    # 소진되었거나, 현재 소모 속도로 제어 지연(평가주기 2회) 안에 소진될 때
+                    if c <= low or (dc < 0 and c + 2 * dc <= low):
+                        state["hungry"], state["since"] = True, now
+                elif c >= high and not inflight:
+                    # 충전분이 쌓임 = 여유 있음. 단, 커널은 실행 중이고 청구만 아직 반영되지 않은 구간
+                    #   (긴 배치 — 청구는 배치 종료 시 한꺼번에 반영됨)은 여유로 보지 않음
+                    state["hungry"], state["since"] = False, now
+            slack_us[n] = int(c)
+            allow_us[n] = int(low)
+            cap_us = int(high)
+            dbg[n] = {"streak": 0, "hungry": state["hungry"], "cur": bool(c <= low),
+                      "credit": int(c), "low": int(low), "high": int(high),
+                      "inflight": bool(inflight), "fresh": bool(fresh)}
+            if state["hungry"]:
+                want.append(n)
+        for n, t in (armed.items() if REDIST_SIGNAL != "credit" else ()):
             st_ts = read_time_stats(t["log"])
             state = self._redist_state.setdefault(
                 n, {"hungry": False, "streak": 0, "since": 0.0})
@@ -527,6 +597,7 @@ class TimeCreditFeeder:
                if wtot > 0 else {})
         self._redist_extra = out
         snap = {"t": round(now, 3), "idle": round(idle, 4),
+                "signal": REDIST_SIGNAL,
                 "slack_us": slack_us, "allow_us": allow_us, "state": dbg,
                 "cap_ticks": REDIST_CAP_TICKS,
                 "want": sorted(want), "extra_us": out}
@@ -536,15 +607,72 @@ class TimeCreditFeeder:
             del self._redist_trace[:2000]
         return out
 
+    def _credit_eval(self, n, t):
+        """테넌트의 실제 크레딧 잔량(μs).
+        반환 (잔량, 직전 판독 대비 변화, 미청구 배치 실행 여부, 신규 판독 여부) 또는 None.
+
+        잔량 = (마지막 프로브 전송 시점까지의 충전 누계) − (해당 프로브의 청구 누계 − 무장 직후 청구 누계 T0).
+        무장(arm) 시 크레딧을 0 으로 맞추므로 이 값은 libbless 내부의 크레딧과 같음.
+        실행 중인 배치의 미청구분은 포함되지 않음(청구는 동기화 시점에 반영됨). 커널 수는 늘고 청구 누계가
+          그대로이면 배치 실행 중으로 보고 호출자에게 알림.
+        None = 기준 없음(로그 없음 · 무장 뒤 통계 줄 없음). 호출자가 재분배 대상에서 제외함."""
+        cr = t.get("cr")
+        if cr is None:
+            _redist_warn(f"{n}: 크레딧 회계 기준이 없다(무장 기록 없음) → 재분배 대상 제외")
+            return None
+        if cr["T0"] is None:
+            try:
+                with open(t["log"], "rb") as f:
+                    f.seek(cr["off0"])
+                    m = _TS_RE.search(f.read(65536).decode("utf-8", "replace"))
+            except OSError:
+                m = None
+            if m is None:
+                if time.time() - cr["t_arm"] > 2 * REDIST_EVAL_TICKS * TICK_S + 1.0:
+                    _redist_warn(f"{n}: 무장 뒤 통계 줄이 없다(log={t['log']}) → 재분배 대상 제외."
+                                 f" time_stats 미발화 또는 경로 오류")
+                return None
+            cr["T0"] = int(m.group(1))
+        st = read_time_stats(t["log"])
+        if st is None:
+            return None
+        try:
+            size = os.path.getsize(t["log"])
+        except OSError:
+            size = 0
+        if size <= cr["probe_size"]:
+            # 마지막 프로브의 응답이 아직 로그에 없음 — 이번 주기에는 판정하지 않음
+            return (cr["credit"] if cr["credit"] is not None else 0.0, 0.0, False, False)
+        total, kern = st
+        prev = cr["prev_total"]
+        inflight = (prev is not None and total == prev[0] and kern > prev[1])
+        cr["prev_total"] = (total, kern)
+        c = cr["g_probe"] - (total - cr["T0"])
+        dc = (c - cr["credit"]) if cr["credit"] is not None else 0.0
+        cr["credit"] = c
+        return (c, dc, inflight, True)
+
     def _redist_probe(self, names):
         """다음 평가에서 읽을 크레딧 값을 libbless 가 로그에 기록하도록 요청함.
 
         (읽기 → 다음 프로브 순서이므로 항상 한 평가 주기 전 값을 사용 = 정착 시간 확보)"""
         with self._lock:
-            socks = [self._tenants[n]["sock"] for n in names
-                     if n in self._tenants]
-        for sk in socks:
-            self._send(sk, "time_stats")
+            ts = [self._tenants[n] for n in names if n in self._tenants]
+        for t in ts:
+            self._probe(t)
+
+    def _probe(self, t):
+        """time_stats 프로브 1회 전송. 전송 시점의 충전 누계를 함께 기록해
+        응답(청구 누계)과 같은 시점의 충전량으로 잔량을 계산함(한 주기 지연 보정)."""
+        with self._send_lock:
+            cr = t.get("cr")
+            if cr is not None:
+                cr["g_probe"] = cr["g"]
+                try:
+                    cr["probe_size"] = os.path.getsize(t["log"])
+                except OSError:
+                    pass
+            self._send(t["sock"], "time_stats")
 
     def start(self):
         if self._thread and self._thread.is_alive():
@@ -565,9 +693,14 @@ class TimeCreditFeeder:
             bud = self.budgets()
             for name, b in bud.items():
                 with self._lock:
-                    sock = self._tenants.get(name, {}).get("sock")
+                    t = self._tenants.get(name) or {}
+                    sock = t.get("sock")
                 if sock:
-                    self._send(sock, f"time_add {b}")
+                    with self._send_lock:
+                        ok = self._send(sock, f"time_add {b}")
+                        cr = t.get("cr")
+                        if cr is not None and ok is not False:
+                            cr["g"] += b      # 실제로 전송한 충전만 집계함
                     if REDIST_ON:
                         self._granted[name] = self._granted.get(name, 0) + b
             if REDIST_ON and bud and self._redist_probe_due:
@@ -648,10 +781,9 @@ class TimeCreditFeeder:
         # 다음 평가에서 읽을 값 요청
         self._ctl_probe_due = True
         with self._lock:
-            socks = [self._tenants[n]["sock"] for n in names
-                     if n in self._tenants]
-        for sk in socks:
-            self._send(sk, "time_stats")
+            ts = {n: self._tenants[n] for n in names if n in self._tenants}
+        for n, t in ts.items():
+            self._probe(t)
 
     def ctlcheck_status(self):
         return {"on": CTLCHECK_ON, "grace_s": CTLCHECK_GRACE_S,
@@ -666,8 +798,9 @@ class TimeCreditFeeder:
         with self._lock:
             tenants = dict(self._tenants)
         for name, t in tenants.items():
-            self._send(t["sock"], "time_stats")
-            # 게이트 전환 신호도 함께 요청함 (libbless 가 BLESS_GATE_METRICS=1 일 때만 gate_* 줄 기록)
+            self._probe(t)
+            # 게이트 전환 신호도 함께 요청함. libbless 가
+            #   BLESS_GATE_METRICS=1 로 실행 중일 때만 gate_* 줄이 로그에 기록됨
             self._send(t["sock"], "gate_stats")
         self._sleep(settle_s)
         now = time.time()
@@ -725,6 +858,7 @@ class TimeCreditFeeder:
                 "tenants": tenants, "recent_resets": hist,
                 # 재분배 관측 — 대상별 배분량
                 "redist": {"on": REDIST_ON,
+                           "signal": REDIST_SIGNAL,   # credit(실제 잔량) | slack(hold · dwell 은 이 방식에서만 사용함)
                            "hungry_frac": REDIST_HUNGRY_FRAC,
                            "hold": REDIST_HOLD, "dwell": REDIST_DWELL,
                            "eval_ticks": REDIST_EVAL_TICKS,
