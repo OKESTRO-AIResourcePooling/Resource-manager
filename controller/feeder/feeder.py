@@ -475,35 +475,59 @@ class TimeCreditFeeder:
             if not REDIST_ON or denom > 1.0:
                 # 꺼짐이거나 Σ > 1(남는 몫 없음) → 기존 동작
                 return base
-            extra = self._redistribute(armed, eff, tot, pool)
+            # 게이트를 해제한(미무장) 테넌트의 계약 몫은 남는 몫에 포함하지 않음.
+            #   Colocation 조합(compute 무장 + memory 해제)에서 1-Σ(무장) 에는 memory 의 계약 몫이 포함되므로,
+            #   이를 compute 에 더하면 memory 를 보호하는 제한이 사라짐.
+            #   재분배 대상은 어느 테넌트에도 계약되지 않은 몫뿐임
+            reserved = sum(
+                self._apply_weight(t.get("contract", t["ratio"]), w.get(n, 1.0))
+                for n, t in self._tenants.items()
+                if not t["armed"] and t.get("resource", "gpu") == "gpu")
+            extra = self._redistribute(armed, eff, tot, pool, reserved)
             if not extra:
                 return base
             return {n: base[n] + extra.get(n, 0) for n in base}
 
-    def _redistribute(self, armed, eff, tot, pool):
-        """남는 몫을 추가 사용 의사가 있는 테넌트에게 배분함.
+    def _redistribute(self, armed, eff, tot, pool, reserved=0.0):
+        """남는 몫을 추가 사용 의사가 있는 테넌트에게 분배함.
 
-        의사 판단 = 잔여 크레딧
-          - gate_count 는 몫이 클수록 증가하는 역반응이 있어 사용하지 않음
-          - time_credit 은 컨테이너 밖에서 읽을 수 없으므로 부여량(Δ Σtime_add) − 사용량(Δcharged)으로 잔량을 재구성함
-          - 잔량(누적, 결정 지평으로 제한)이 허용 여유(tick 하나 분 부여량) 이하이면 추가 사용 의사가 있는 것으로 봄
-        판정 안정화 (제어가 관측을 바꿔 판정이 흔들리는 것을 방지):
-            (ㄱ) 판정은 tick 이 아니라 REDIST_EVAL_TICKS 주기로만 수행
-            (ㄴ) 연속 REDIST_HOLD 회 같은 판정이어야 상태를 변경
-            (ㄷ) 변경 후 REDIST_DWELL 평가 주기 동안 재변경하지 않음
-        분배 비율 = 원래 몫에 비례
-          - 균등 분배는 작은 몫과 큰 몫이 같은 여유를 받아 계약 순서가 뒤집힘. 비례 분배는 순서를 보존함
-          - 최소 보장(base)은 그대로 유지되므로 작은 몫이 불리해지지 않음
-        최소 보장 보호: 이 함수는 가산분만 반환하며 base 를 줄이는 경로가 없음. 총합도 봉투를 넘지 않음:
+        reserved = 미무장 테넌트의 계약 몫 합. 남는 몫에서 제외함
+
+        의사 판단 = 잔여 크레딧. gate_count 는 몫이 클수록 늘어나는 특성이 있어 사용하지 않음.
+          libbless 의 time_credit 은 컨테이너 밖에서 읽을 수 없으므로 feeder 가
+          충전량(Δ Σtime_add) − 사용량(Δcharged) 으로 평가창의 잔량을 계산함
+        진동 방지 — 제어가 관측을 바꾸어 판정이 흔들리지 않도록 세 가지 조건을 둠:
+            (ㄱ) 판정은 tick 이 아니라 REDIST_EVAL_TICKS 주기로만 수행함
+            (ㄴ) 연속 REDIST_HOLD 회 같은 판정이어야 상태를 바꿈
+            (ㄷ) 바꾼 뒤 REDIST_DWELL 평가주기 동안은 다시 바꾸지 않음
+        분배 비율 = 원래 몫에 비례. 균등 분배는 작은 몫과 큰 몫이 같은 여유를 받아 계약 순서가 바뀔 수 있음
+        최소 보장: 이 함수는 가산분만 반환하므로 base 를 줄이지 않음. 총합도 봉투를 넘지 않음:
             Σbase + Σextra ≤ pool·Σeff + pool·(1-Σeff) = pool.
         """
-        idle = 1.0 - tot
+        idle = 1.0 - tot - reserved
         if idle <= 1e-6:
+            # 남는 몫 없음 — 직전 평가의 가산분을 회수함(새 테넌트의 계약 몫을 침범하지 않도록 함).
+            #   관측 스냅샷도 평가 주기로 갱신해 /feeder/status 의 redist.last 가 이전 작업의 값으로 남지 않게 함.
+            #   Σ>1(오버커밋)에서는 이 함수가 호출되지 않으므로 last.t 가 갱신되지 않음
+            now = time.time()
+            if self._redist_extra or (now - self._redist_eval_t) >= REDIST_EVAL_TICKS * TICK_S:
+                self._redist_eval_t = now
+                self._redist_extra = {}
+                self._redist_last = {"t": round(now, 3), "idle": 0.0,
+                                     "reserved": round(reserved, 4),
+                                     "want": [], "extra_us": {}}
             return {}
         now = time.time()
         if (now - self._redist_eval_t) < REDIST_EVAL_TICKS * TICK_S:
-            # 평가 주기가 아니면 직전 확정분 유지 (진동 방지 (ㄱ))
-            return {n: v for n, v in self._redist_extra.items() if n in armed}
+            # 평가 주기 밖 — 직전 확정분을 유지함
+            cached = {n: v for n, v in self._redist_extra.items() if n in armed}
+            # 직전 평가 후 남는 몫이 줄었으면(테넌트 합류 · 미무장 전환) 다음 평가를 기다리지 않고
+            #   즉시 남는 몫 안으로 줄임 — 불변식 Σbase + Σextra ≤ pool·(1 − reserved) 를 평가 주기 사이에도 유지함
+            lim = pool * idle
+            s = sum(cached.values())
+            if s > lim + 1:
+                cached = {n: int(v * lim / s) for n, v in cached.items()}
+            return cached
         self._redist_eval_t = now
         self._redist_probe_due = True     # 이번 평가 후 한 번만 프로브
         win = max(1, REDIST_EVAL_TICKS)
@@ -597,7 +621,7 @@ class TimeCreditFeeder:
                if wtot > 0 else {})
         self._redist_extra = out
         snap = {"t": round(now, 3), "idle": round(idle, 4),
-                "signal": REDIST_SIGNAL,
+                "reserved": round(reserved, 4), "signal": REDIST_SIGNAL,
                 "slack_us": slack_us, "allow_us": allow_us, "state": dbg,
                 "cap_ticks": REDIST_CAP_TICKS,
                 "want": sorted(want), "extra_us": out}
