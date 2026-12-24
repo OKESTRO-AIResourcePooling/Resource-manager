@@ -744,10 +744,23 @@ class TimeCreditFeeder:
         읽기 실패는 '활동 중'으로 처리함 (편승을 열지 않는 안전한 방향)."""
         if not hasattr(self, "_wc_kern"):
             self._wc_kern = {}
+            self._wc_size = {}
         delta = {}
         with self._lock:
             infos = {n: dict(self._tenants.get(n, {})) for n in names}
+            # 몫을 줄인(임대 중) 테넌트에는 편승을 허용하지 않음 — 허용하면 크레딧 없이 실행되어
+            #   Feedback 의 축소 효과가 없어짐
+            closed = {n for n in names if n in self._ratio_lease
+                      and infos[n].get("ratio", 0) < infos[n].get("contract", 0) - 1e-9}
         for n in names:
+            try:                      # 로그가 늘지 않았으면 값도 같음 — 틱마다 다시 읽지 않음
+                sz = os.path.getsize(infos[n].get("log", ""))
+            except OSError:
+                sz = None
+            if sz is not None and self._wc_size.get(n) == sz and n in self._wc_kern:
+                delta[n] = 0
+                continue
+            self._wc_size[n] = sz
             st = read_time_stats(infos[n].get("log", ""))
             if st is None:
                 delta[n] = 1          # 읽기 실패 = 활동 중으로 처리 (안전한 방향)
@@ -756,7 +769,8 @@ class TimeCreditFeeder:
             delta[n] = k - self._wc_kern.get(n, k)
             self._wc_kern[n] = k
         for n in names:
-            others_active = any(delta[m] > 0 for m in names if m != n)
+            others_active = (n in closed
+                             or any(delta[m] > 0 for m in names if m != n))
             sock = infos[n].get("sock")
             if sock:
                 self._send(sock, f"peer_idle {0 if others_active else 1}")
@@ -875,6 +889,7 @@ class TimeCreditFeeder:
             restores = list(self._lease_restores[-10:])
             restore_total = self._lease_restore_total
         return {"tick_ms": TICK_S * 1000, "env_scale": self._env_scale,
+                "time_wc": TIME_WC_ON,      # 유휴 편승 신호 전송 여부(파드 쪽은 env BLESS_TIME_WC)
                 "ratio_lease": lease, "lease_restores": restores,
                 "lease_restore_total": restore_total,
                 "lease_default_s": RATIO_LEASE_DEFAULT_S,
