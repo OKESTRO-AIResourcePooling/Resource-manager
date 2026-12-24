@@ -357,31 +357,45 @@ def _slice_extra(tenant_id):
 _NPU_CACHE = {"t": 0.0, "v": None}
 
 
-def _npu_available():
-    """NPU 가용 코어 — 노드 allocatable(플러그인 동적 광고와 같은 소스)에서 조회.
-
-    조회 실패 시 None. 10s 캐시 (플러그인 광고 갱신 주기보다 짧고 /capacity 폴링 부하를 줄임)."""
+def _k8s_get(path):
+    """K8s API GET(SA 토큰). 클러스터 밖이거나 실패하면 예외 — 호출자가 처리함."""
     import ssl
     import urllib.request
+    sa = "/var/run/secrets/kubernetes.io/serviceaccount"
+    host = os.environ.get("KUBERNETES_SERVICE_HOST", "")
+    if not host:
+        raise RuntimeError("클러스터 밖")
+    tok = open(os.path.join(sa, "token")).read().strip()
+    ctx = ssl.create_default_context(cafile=os.path.join(sa, "ca.crt"))
+    req = urllib.request.Request(
+        "https://%s:%s%s" % (host, os.environ.get("KUBERNETES_SERVICE_PORT", "443"), path),
+        headers={"Authorization": "Bearer " + tok})
+    with urllib.request.urlopen(req, timeout=3, context=ctx) as r:
+        return json.load(r)
+
+
+def _npu_available():
+    """NPU 가용 코어 — 노드 allocatable(플러그인의 동적 광고와 같은 소스) 기준.
+    조회 실패 시 None. 10 s 캐시(/capacity 폴링 부하 방지).
+
+    가용 = allocatable − 이 노드의 파드가 요청한 PE.
+      할당된 PE 는 Healthy 로 유지되어 allocatable 에서 빠지지 않으므로 요청량을 따로 뺌."""
     now = time.time()
     if now - _NPU_CACHE["t"] < 10:
         return _NPU_CACHE["v"]
-    sa = "/var/run/secrets/kubernetes.io/serviceaccount"
-    host = os.environ.get("KUBERNETES_SERVICE_HOST", "")
-    v = None
-    if host:
-        try:
-            tok = open(os.path.join(sa, "token")).read().strip()
-            ctx = ssl.create_default_context(cafile=os.path.join(sa, "ca.crt"))
-            url = "https://%s:%s/api/v1/nodes/%s" % (
-                host, os.environ.get("KUBERNETES_SERVICE_PORT", "443"), _node_name())
-            req = urllib.request.Request(url, headers={"Authorization": "Bearer " + tok})
-            with urllib.request.urlopen(req, timeout=3, context=ctx) as r:
-                al = json.load(r).get("status", {}).get("allocatable", {})
-                if "keti.re.kr/npu-pe" in al:
-                    v = int(al["keti.re.kr/npu-pe"])
-        except Exception:
-            v = None
+    v, res = None, "keti.re.kr/npu-pe"
+    try:
+        al = _k8s_get("/api/v1/nodes/%s" % _node_name()).get("status", {}).get("allocatable", {})
+        if res in al:
+            # resourceVersion=0: API 서버의 캐시에서 응답함(주기 조회의 부하 감소)
+            pods = _k8s_get("/api/v1/pods?resourceVersion=0&fieldSelector=spec.nodeName%3D" + _node_name())
+            used = sum(int(((c.get("resources") or {}).get("limits") or {}).get(res, 0))
+                       for q in pods.get("items", [])
+                       if q.get("status", {}).get("phase") not in ("Succeeded", "Failed")
+                       for c in q["spec"].get("containers", []))
+            v = max(0, int(al[res]) - used)
+    except Exception:
+        v = None
     _NPU_CACHE["t"], _NPU_CACHE["v"] = now, v
     return v
 
