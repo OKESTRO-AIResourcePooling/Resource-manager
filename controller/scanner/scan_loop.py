@@ -30,6 +30,9 @@ from collections import deque
 GATE_S = 3.0
 GATE_KERNELS = 180
 WINDOW_S = 10.0        # 분류 창(초). 더 짧으면 decode 의 cm 편차가 커짐
+CM_COMPUTE_MIN = 0.6   # 절대 경계(classify.py 와 같은 값): cm ≥ 0.6 이면 연산 집약 후보
+THETA = 0.24           # 조합 내 cm 차이 임계
+#   동종 조합의 차이(최대 0.150)와 이종 조합의 차이(최소 0.337) 사이의 가운데 값
 
 sys.path.insert(0, os.environ.get("KRAKEN_ROOT", "/opt/kraken"))
 try:
@@ -145,6 +148,53 @@ class TraceReader:
                 self.agg_seen = True
         except (ValueError, IndexError):
             self.cur = None           # 손상된 줄 — 해당 덩어리를 버림
+
+    def window(self, now):
+        """최근 WINDOW_S 초(실시간 기준)의 통계. 덩어리가 없으면 None."""
+        # 덩어리는 창이 끝난 뒤(다음 커널 · 플러시 시점) 기록되므로 덩어리 하나(1 s)만큼 여유를 둠
+        bl = [b for b in self.blocks if b["rt"] >= now - WINDOW_S - 1.0]
+        if not bl:
+            return None
+        n = sum(b["n"] for b in bl)
+        c = sum(b["c"] for b in bl)
+        m = sum(b["m"] for b in bl)
+        u = sum(b["u"] for b in bl)
+        span = sum(min(b["end"] - b["start"], int(1.5e9)) for b in bl if b["n"] > 0) / 1e9
+        tot = c + m + u
+        # 발사율 = 첫 덩어리 시작부터 마지막 덩어리 시작까지의 커널 수 ÷ 그 사이의 시간.
+        #   덩어리 길이(1 s)로 나누면 유휴 구간이 빠져 게이트에 걸린 작업의 속도가 실제보다 크게 나오므로
+        #   시작 간격으로 나눔
+        el = (bl[-1]["start"] - bl[0]["start"]) / 1e9 if len(bl) > 1 else 0.0
+        return {"n_kernels": n, "cm": (c / (c + m)) if (c + m) > 0 else None,
+                "uncertain": (u / tot) if tot > 0 else 1.0,
+                "coverage": min(1.0, span / WINDOW_S),
+                "run_s": (now - self.run_rt0) if self.run_rt0 is not None else 0.0,
+                "kernels_per_s": (sum(b["n"] for b in bl[:-1]) / el) if el > 0 else 0.0,
+                "busy_frac": (sum(b["dur"] for b in bl[:-1]) / (el * 1e9)) if el > 0 else 0.0,
+                "blocks": len(bl), "age_s": now - bl[-1]["rt"]}
+
+
+def decide_labels(cms):
+    """{작업: cm} → {작업: COMPUTE_BOUND | MEMORY_BOUND | UNKNOWN}  (조합 내 차이 + 절대 경계)
+
+    함께 실행되는 작업 중 가장 큰 cm(hi)을 기준으로:
+      · 연산 집약: cm ≥ CM_COMPUTE_MIN 이고 hi 와의 차이가 THETA 미만
+      · 메모리 집약: cm < CM_COMPUTE_MIN 이고 hi 와의 차이가 THETA 이상이며, hi 가 연산 집약
+      · 그 밖: UNKNOWN (근거 없음 → 와이어러는 선언만 사용)
+    두 조건을 함께 요구하는 이유 — 게이트를 잘못 해제하면 상대 작업의 계약이 깨지고, 잘못 걸면 이득만
+    줄어들기 때문임. 해제 근거(메모리 집약)와 선언에 반하는 판정은 두 조건을 모두 만족할 때만 냄.
+    작업이 하나뿐이면 비교 대상이 없으므로 모두 UNKNOWN 임.
+    """
+    out = {t: "UNKNOWN" for t in cms}
+    if len(cms) < 2:
+        return out
+    hi = max(cms.values())
+    for t, cm in cms.items():
+        if cm >= CM_COMPUTE_MIN and (hi - cm) < THETA:
+            out[t] = "COMPUTE_BOUND"
+        elif cm < CM_COMPUTE_MIN and (hi - cm) >= THETA and hi >= CM_COMPUTE_MIN:
+            out[t] = "MEMORY_BOUND"
+    return out
 
 
 def trace_stats(path):
