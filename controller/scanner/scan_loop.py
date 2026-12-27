@@ -1,46 +1,56 @@
 #!/usr/bin/env python3
 """워크로드 성격 관측을 게이트 배치에 연결하는 스캐너.
 
-트레이서가 테넌트 디렉터리에 남기는 trace.<pid>.txt 를 주기적으로 조회하고, 표본 충분성 게이트를
-통과한 것만 분류해 같은 위치에 `obs_class` 로 기록함. Go 와이어러(bless_feeder.go)가
-`class`(선언)와 함께 이 파일을 읽음.
+tracer(kernel_tracer.so)가 테넌트 디렉터리에 남기는 기록을 주기적으로 읽어, 작업마다 최근 창의
+성격(연산 집약 / 메모리 집약)을 판정하고 같은 위치에 `obs_class` · `obs_meta.json` 으로 기록함.
+Go 와이어러(bless_feeder.go)가 `class`(선언)와 함께 `obs_class` 를 읽음(KRAKEN_SCANNER_LINK=1).
 
-기본 꺼짐. 이 프로세스를 실행하지 않으면 `obs_class` 가 생성되지 않고, 와이어러는 선언만 사용함.
+판정 방식:
 
-게이트: 경과 >= GATE_S 초 AND 누적 커널 >= GATE_KERNELS 개
-  · GATE_S 3.0 — 측정 대상 워크로드 중 분류가 가장 늦게 안정된 시점(decode)
-    (decode 는 앞부분의 prefill 국면 때문에 커널 수를 늘려도 해결되지 않음)
-  · GATE_KERNELS 180 — 관측된 오판의 최대 커널 수(15)와 정답 최소 커널 수(180) 사이의 하한
-  · 두 축이 모두 필요함: 커널 수만 쓰면 발사율이 높은 워크로드 기준으로 대기가 길어지고,
-    시간만 쓰면 발사율이 낮은 워크로드가 적은 커널로 통과함
+  ① 창 분류      최근 WINDOW_S 초만 사용함(누적 분류는 초기 구간의 영향이 오래 남음)
+  ② 조합 내 차이 절대 경계만으로 나누지 않고, 함께 실행되는 작업끼리의 cm 차이가 THETA 이상일 때만
+                 서로 다른 성격으로 판정함(경계 근처의 값이 흔들려도 판정이 바뀌지 않게 함)
+  ③ 기록 형식    tracer 의 집계 모드(KTRACE_AGG_MS)를 읽음 — 1 s 창의 커널 이름별 합계.
+                 파일을 처음부터 다시 읽지 않고 늘어난 부분만 읽음
 
-게이트 통과 전에는 `obs_class` 를 기록하지 않음 (와이어러에는 UNKNOWN 과 같음).
+상주 운용:
+  · 실행 중인 작업만 대상으로 함(bless 소켓 연결 가능 여부). 종료된 작업의 기록은 삭제함
+    (devID 가 재사용될 때 이전 작업의 기록이 섞이지 않게 함)
+  · obs_class 는 매 스캔마다 갱신함(하트비트). 와이어러는 갱신이 끊긴 파일을 사용하지 않으므로
+    스캐너가 종료되면 선언만 사용하는 동작으로 돌아감
+  · 판정 근거가 없으면 UNKNOWN 을 기록함(와이어러에서는 관측 없음과 같음)
 
-분석 입력: tracer 의 집계 기록(KTRACE_AGG_MS — 1 s 창의 커널 이름별 합계)을 TraceReader 가
-늘어난 부분만 읽음. 누적 분류(scan_once)는 커널별 기록을 읽음.
+이 프로세스를 실행하지 않거나 tracer 가 꺼져 있으면 obs_class 가 생성되지 않으며, 와이어러는
+  선언만 사용함
 """
 import argparse
 import glob
 import json
 import os
+import re
+import socket
 import sys
 import time
 from collections import deque
 
-GATE_S = 3.0
-GATE_KERNELS = 180
+# ── 상수 ─────────────────────────────────────────────
 WINDOW_S = 10.0        # 분류 창(초). 더 짧으면 decode 의 cm 편차가 커짐
+GATE_KERNELS = 180     # 판정에 필요한 최소 커널 수
+#   창이 채워졌는지는 끊기지 않고 활동한 시간으로 판단함(run_s ≥ WINDOW_S).
+#     경과 시간만 보면 준비 단계의 커널만 실행한 작업이 잘못 판정될 수 있음.
+#     활동이 fresh_s(6 s) 넘게 끊기면 처음부터 다시 계산함
 CM_COMPUTE_MIN = 0.6   # 절대 경계(classify.py 와 같은 값): cm ≥ 0.6 이면 연산 집약 후보
 THETA = 0.24           # 조합 내 cm 차이 임계
 #   동종 조합의 차이(최대 0.150)와 이종 조합의 차이(최소 0.337) 사이의 가운데 값
+UNCERTAIN_MAX = 0.2    # 미분류 커널 시간이 이보다 많으면 근거 부족으로 처리
+LOG_MAX = 16 * 1024 * 1024   # 판정 로그 상한
+RAW_WARN = "tracer 가 집계 모드가 아니다(커널마다 한 줄) — 상주 분석 대상이 아니다. 플러그인 --tracer-agg-ms 를 확인하라"
 
 sys.path.insert(0, os.environ.get("KRAKEN_ROOT", "/opt/kraken"))
 try:
-    from profiler.kernel_class.classify import summarize
     from profiler.kernel_class.patterns import classify_kernel_name
 except Exception:
     sys.path.insert(0, os.path.abspath("."))
-    from profiler.kernel_class.classify import summarize
     from profiler.kernel_class.patterns import classify_kernel_name
 
 try:                          # 반복 주기 분석은 numpy 가 있을 때만 수행함 — 없으면 주기 항목을 비워 둠
@@ -60,6 +70,21 @@ def name_class(name):
         if len(_NAME_CLASS) < 100000:
             _NAME_CLASS[name] = c
     return c
+
+
+def sock_alive(d):
+    """해당 디렉터리에 연결 가능한 bless 소켓이 있는지 확인(파일 존재가 아니라 수신 여부 기준)."""
+    for p in glob.glob(os.path.join(d, "bless-*.sock")):
+        s = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)
+        try:
+            s.connect(p)
+            s.send(b"ping")           # libbless 가 처리하지 않는 명령이므로 영향 없음
+            return True
+        except OSError:
+            continue
+        finally:
+            s.close()
+    return False
 
 
 class TraceReader:
@@ -230,11 +255,139 @@ def decide_labels(cms):
     return out
 
 
+class Scanner:
+    def __init__(self, sock_dir, log, now_fn=time.time, alive_fn=sock_alive, interval=2.0):
+        self.sock_dir = sock_dir
+        self.log = log
+        self.now = now_fn
+        self.alive = alive_fn
+        self.interval = interval
+        self.readers = {}
+        self.last_label = {}
+        self.warned = set()
+        self.n_scan = 0
+        self.fresh_s = 2.0 + 2 * interval   # tracer 창 1 s + 플러시 여유 1 s + 스캔 주기 × 2
+
+    def _warn(self, key, msg):
+        if key not in self.warned:
+            self.warned.add(key)
+            self.log("[경고] " + msg)
+
+    def _gc(self, d, now):
+        """종료된 작업의 기록을 삭제함(유예 60 s — 와이어러의 소켓 유예보다 길게 둠).
+        디스크 증가와 devID 재사용 시 기록이 섞이는 것을 방지함."""
+        for p in glob.glob(os.path.join(d, "trace.*.txt")) + glob.glob(os.path.join(d, "trace.*.txt.1")):
+            try:
+                if re.fullmatch(r"trace\.\d+\.txt(\.1)?", os.path.basename(p)) and now - os.stat(p).st_mtime > 60.0:
+                    os.remove(p)
+            except OSError:
+                pass
+        for f in ("obs_class", "obs_meta.json"):
+            try:
+                os.remove(os.path.join(d, f))
+            except OSError:
+                pass
+
+    def _extras(self, t, d, gate, now):
+        """반복 주기 · 메모리 최고치. 값이 없으면 None(0 으로 채우지 않음)."""
+        per, strength = (None, 0.0)
+        if gate in ("passed", "low-confidence"):
+            per, strength = self.readers[t].period(now)
+        mem = {}
+        try:                                          # 종료 감지기(term_online)가 1 s 마다 기록하는 작업별 GPU 메모리
+            m = json.load(open(os.path.join(d, "gpu_mem.json")))
+            if now - m["ts"] <= 10.0:
+                mem = m
+        except (OSError, ValueError, KeyError, TypeError):
+            pass
+        return {"period_s": per, "period_strength": round(strength, 3),
+                "gpu_mem_mb": mem.get("mem_mb"), "gpu_mem_peak_mb": mem.get("peak_mb")}
+
+    def _write(self, d, label, meta):
+        tmp = os.path.join(d, ".obs_class.tmp")
+        with open(tmp, "w") as f:
+            f.write(label)
+        os.replace(tmp, os.path.join(d, "obs_class"))        # 원자적 교체 + 매 스캔 갱신(하트비트)
+        tmp = os.path.join(d, ".obs_meta.tmp")
+        with open(tmp, "w") as f:
+            json.dump(meta, f, ensure_ascii=False)
+        os.replace(tmp, os.path.join(d, "obs_meta.json"))
+
+    def scan(self):
+        now = self.now()
+        self.n_scan += 1
+        live, stats = {}, {}
+        for d in sorted(glob.glob(os.path.join(self.sock_dir, "*"))):
+            if not os.path.isdir(d):
+                continue
+            t = os.path.basename(d)
+            if not self.alive(d):
+                self.readers.pop(t, None)
+                self.last_label.pop(t, None)
+                self._gc(d, now)
+                continue
+            r = self.readers.get(t)
+            if r is None:
+                r = self.readers[t] = TraceReader(d, gap_s=self.fresh_s)
+            try:
+                r.poll()
+            except OSError as e:
+                self._warn("read-" + t, "%s: 기록을 읽지 못했다(%r) — 이번 주기 판정 보류" % (t, e))
+            live[t] = d
+            stats[t] = r.window(now)
+        # 판정 대상 = 최소 커널 수와 활동 시간을 만족한 작업
+        cms, gate = {}, {}
+        for t, w in stats.items():
+            r = self.readers[t]
+            if r.raw_mode and not r.agg_seen:
+                gate[t] = "raw-mode"
+                self._warn("raw-" + t, "%s: %s" % (t, RAW_WARN))
+            elif w is None:
+                gate[t] = "no-data" if r.path is None else "idle"
+            elif w["age_s"] > self.fresh_s:
+                gate[t] = "idle"
+            elif w["run_s"] < WINDOW_S or w["n_kernels"] < GATE_KERNELS:
+                gate[t] = "waiting"
+            elif w["cm"] is None or w["uncertain"] > UNCERTAIN_MAX:
+                gate[t] = "low-confidence"
+            else:
+                gate[t] = "passed"
+                cms[t] = w["cm"]
+        labels = decide_labels(cms)
+        hi = max(cms.values()) if cms else None
+        for t, d in live.items():
+            lab = labels.get(t, "UNKNOWN")
+            w = stats[t] or {}
+            meta = {"gate": gate[t], "classification": lab,
+                    "cm": round(w["cm"], 4) if w.get("cm") is not None else None,
+                    "n_kernels": w.get("n_kernels"), "coverage": round(w.get("coverage", 0.0), 3),
+                    "run_s": round(w.get("run_s", 0.0), 1),
+                    "uncertain": round(w.get("uncertain", 1.0), 3),
+                    "kernels_per_s": round(w.get("kernels_per_s", 0.0), 1),
+                    "busy_frac": round(w.get("busy_frac", 0.0), 4),
+                    "window_s": WINDOW_S, "rule": "pair-diff+absolute",
+                    "peers": len(cms), "hi_cm": round(hi, 4) if hi is not None else None,
+                    **self._extras(t, d, gate[t], now),
+                    "theta": THETA, "ts": round(now, 3)}
+            try:
+                self._write(d, lab, meta)
+            except OSError as e:
+                self._warn("write-" + t, "%s: obs_class 를 쓰지 못했다(%r)" % (t, e))
+            if self.last_label.get(t) != (lab, gate[t]):
+                self.last_label[t] = (lab, gate[t])
+                self.log("%.2f\t%s\t%s\tgate=%s\tcm=%s\tn=%s\tcover=%s\tpeers=%d"
+                         % (now, t, lab, gate[t], meta["cm"], meta["n_kernels"], meta["coverage"],
+                            len(cms)))
+        return {"live": len(live), "passed": len(cms), "labels": labels, "gate": gate, "stats": stats}
+
+
+# ── 누적 분류(--mode cumulative) ───────────────
+GATE_S = 3.0
+
+
 def trace_stats(path):
-    """(커널 수, 경과 초) — 전체 파싱 없이 첫 / 마지막 타임스탬프만 확인."""
-    n = 0
-    t0 = None
-    t1 = None
+    """(커널수, 경과초) — 첫/마지막 K 줄의 타임스탬프."""
+    n, t0, t1 = 0, None, None
     with open(path, "rb") as f:
         for line in f:
             if not line.startswith(b"K|"):
@@ -253,8 +406,6 @@ def trace_stats(path):
 
 
 def newest_trace(d):
-    """워크로드 프로세스의 트레이스 = 가장 큰 파일
-    (LD_PRELOAD 가 컨테이너의 모든 프로세스에 적용되어 bash / cat 등의 트레이스는 0 B 로 남음)."""
     best, bt = None, -1
     for p in glob.glob(os.path.join(d, "trace.*.txt")):
         try:
@@ -266,7 +417,8 @@ def newest_trace(d):
     return best
 
 
-def scan_once(sockdir, log):
+def scan_once_cumulative(sockdir, log):
+    from profiler.kernel_class.classify import summarize
     n_written = 0
     for d in sorted(glob.glob(os.path.join(sockdir, "*"))):
         if not os.path.isdir(d):
@@ -275,46 +427,21 @@ def scan_once(sockdir, log):
         tr = newest_trace(d)
         if tr is None:
             continue
-        meta_p = os.path.join(d, "obs_meta.json")
-        prev = {}
-        if os.path.exists(meta_p):
-            try:
-                prev = json.load(open(meta_p))
-            except Exception:
-                prev = {}
         n, el = trace_stats(tr)
         if el < GATE_S or n < GATE_KERNELS:
-            # 아직 분류가 나오지 않은 이유를 기록함
-            if prev.get("gate") != "waiting" or prev.get("n_kernels") != n:
-                json.dump({"gate": "waiting", "n_kernels": n,
-                           "elapsed_s": round(el, 3),
-                           "need": {"s": GATE_S, "kernels": GATE_KERNELS},
-                           "ts": round(time.time(), 3)},
-                          open(meta_p, "w"), ensure_ascii=False)
             continue
         try:
             r = summarize(tr, tenant, workload_type=None)
         except Exception as e:
-            json.dump({"gate": "error", "err": "%s: %s" % (type(e).__name__, e),
-                       "ts": round(time.time(), 3)},
-                      open(meta_p, "w"), ensure_ascii=False)
+            log("%s 분류 실패: %s: %s" % (tenant, type(e).__name__, e))
             continue
         cls = r["classification"]
-        if prev.get("gate") == "passed" and prev.get("classification") == cls:
-            continue
-        json.dump({"gate": "passed", "classification": cls,
-                   "confidence": r["confidence"],
-                   "cm": r["compute_memory_ratio"],
-                   "n_kernels": n, "elapsed_s": round(el, 3),
-                   "ts": round(time.time(), 3)},
-                  open(meta_p, "w"), ensure_ascii=False)
         tmp = os.path.join(d, ".obs_class.tmp")
         with open(tmp, "w") as f:
             f.write(cls)
-        os.replace(tmp, os.path.join(d, "obs_class"))   # 원자적 교체
+        os.replace(tmp, os.path.join(d, "obs_class"))
         log("%.2f\t%s\t%s\tconf=%s\tcm=%s\tn=%d\tel=%.2f"
-            % (time.time(), tenant, cls, r["confidence"],
-               r["compute_memory_ratio"], n, el))
+            % (time.time(), tenant, cls, r["confidence"], r["compute_memory_ratio"], n, el))
         n_written += 1
     return n_written
 
@@ -323,28 +450,52 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--sock-dir", default="/var/lib/kraken/socks")
     ap.add_argument("--interval", type=float, default=2.0)
-    ap.add_argument("--log", default=os.environ.get(
-        "KRAKEN_SCAN_LOG", "/tmp/kraken_scan_loop.log"))
+    ap.add_argument("--log", default=os.environ.get("KRAKEN_SCAN_LOG", "/tmp/kraken_scan_loop.log"))
     ap.add_argument("--duration", type=float, default=0)
+    ap.add_argument("--mode", default="window", choices=["window", "cumulative"],
+                    help="window = 상주판(집계 기록 · 최근 창). cumulative = 이전 누적 분류(재현용)")
     a = ap.parse_args()
-    lg = open(a.log, "a")
+    state = {"lg": open(a.log, "a")}
 
     def log(line):
+        lg = state["lg"]
         lg.write(line + "\n")
         lg.flush()
         print("[scan] " + line, flush=True)
+        # 로그가 LOG_MAX 를 넘으면 .1 로 넘기고 새로 생성함
+        try:
+            if lg.tell() > LOG_MAX:
+                lg.close()
+                os.replace(a.log, a.log + ".1")
+                state["lg"] = open(a.log, "a")
+                state["lg"].write("# rotated — 앞부분은 %s.1\n" % a.log)
+        except OSError:
+            pass
 
-    log("# START sock=%s gate=%ss/%dkernels" % (a.sock_dir, GATE_S, GATE_KERNELS))
+    log("# START mode=%s sock=%s window=%ss gate_kernels=%d theta=%s interval=%ss"
+        % (a.mode, a.sock_dir, WINDOW_S, GATE_KERNELS, THETA, a.interval))
+    sc = Scanner(a.sock_dir, log, interval=a.interval)
     t0 = time.time()
+    beat = 0
     try:
         while True:
-            scan_once(a.sock_dir, log)
+            s0 = time.time()
+            if a.mode == "cumulative":
+                scan_once_cumulative(a.sock_dir, log)
+            else:
+                res = sc.scan()
+                beat += 1
+                if beat >= max(1, int(60.0 / a.interval)):      # 1분마다 하트비트(변화가 없어도 출력)
+                    beat = 0
+                    print("[scan] 하트비트: 작업 %d개 · 판정 통과 %d개 · 스캔 %.0f ms · 라벨 %s"
+                          % (res["live"], res["passed"], (time.time() - s0) * 1000,
+                             {t: l for t, l in res["labels"].items()}), flush=True)
             if a.duration and time.time() - t0 > a.duration:
                 break
-            time.sleep(a.interval)
+            time.sleep(max(0.0, a.interval - (time.time() - s0)))
     finally:
         log("# END")
-        lg.close()
+        state["lg"].close()
 
 
 if __name__ == "__main__":
