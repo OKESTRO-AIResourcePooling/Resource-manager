@@ -43,6 +43,13 @@ except Exception:
     from profiler.kernel_class.classify import summarize
     from profiler.kernel_class.patterns import classify_kernel_name
 
+try:                          # 반복 주기 분석은 numpy 가 있을 때만 수행함 — 없으면 주기 항목을 비워 둠
+    import numpy as np
+    from profiler.timeseries.periodicity import detect_period
+except Exception as _e:
+    np, detect_period = None, None
+    print("[scan][경고] 주기 분석을 쓸 수 없다(%r) — period_s 를 내지 않는다" % (_e,), flush=True)
+
 _NAME_CLASS = {}       # 커널 이름 → COMPUTE|MEMORY|UNCERTAIN (이름 종류가 수십~수백 개이므로 전부 캐시함)
 
 
@@ -129,12 +136,16 @@ class TraceReader:
             if c == b"W|":
                 p = ln.split(b"|")
                 self.cur = {"start": int(p[1]), "end": int(p[2]), "n": int(p[3]), "dur": int(p[4]),
-                            "rt": int(p[6]) / 1e9, "c": 0, "m": 0, "u": 0}
+                            "rt": int(p[6]) / 1e9, "c": 0, "m": 0, "u": 0, "bins": None}
             elif c == b"A|":
                 if self.cur is not None:
                     p = ln.split(b"|", 3)
                     k = name_class(p[3].decode("utf-8", "replace"))
                     self.cur["c" if k == "COMPUTE" else "m" if k == "MEMORY" else "u"] += int(p[2])
+            elif c == b"P|":
+                if self.cur is not None:
+                    p = ln.split(b"|")
+                    self.cur["bins"] = (int(p[1]) / 1000.0, [int(x) for x in p[2:]])
             elif c == b"E|":
                 if self.cur is not None and int(ln.split(b"|")[1]) == self.cur["start"]:
                     if self.cur["n"] > 0 and (self.run_rt0 is None or not self.blocks
@@ -148,6 +159,28 @@ class TraceReader:
                 self.agg_seen = True
         except (ValueError, IndexError):
             self.cur = None           # 손상된 줄 — 해당 덩어리를 버림
+
+    def period(self, now):
+        """최근 창의 반복 주기. 50 ms 칸의 커널 실행 시간을 이어 자기상관으로 계산함
+        (profiler/timeseries/periodicity.detect_period 의 판정식 · 임계 사용).
+        반환 (주기 s 또는 None, 세기). 칸이 50 ms 이므로 0.1 s 보다 짧은 주기는 None 을 반환함."""
+        bl = [b for b in self.blocks if b["rt"] >= now - WINDOW_S - 1.0 and b.get("bins")]
+        if len(bl) < 5 or detect_period is None:
+            return None, 0.0
+        dt = bl[0]["bins"][0]
+        t0 = bl[0]["start"]
+        n = int((bl[-1]["start"] - t0) / 1e9 / dt) + len(bl[-1]["bins"][1])
+        if not 0 < n <= 4000:
+            return None, 0.0
+        x = np.zeros(n)
+        for b in bl:                                  # 덩어리 사이의 유휴 구간은 0 으로 남음
+            i = int(round((b["start"] - t0) / 1e9 / dt))
+            v = b["bins"][1][:n - i]
+            x[i:i + len(v)] = v
+        if x.std() < 0.05 * max(x.mean(), 1.0):
+            return None, 0.0                          # 연속 실행 — 주기 없음
+        r = detect_period(x, dt, min_lag_s=2 * dt, max_lag_s=WINDOW_S / 2)
+        return (float(r["period_s"]) if r["periodic"] else None), float(r["strength"])
 
     def window(self, now):
         """최근 WINDOW_S 초(실시간 기준)의 통계. 덩어리가 없으면 None."""
