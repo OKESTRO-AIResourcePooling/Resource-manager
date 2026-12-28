@@ -391,20 +391,43 @@ def main():
         log(f"{time.time():.2f}", "SPACE", agg_tenant, f"lvl={lvl}", f"pct={pct}", reason)
         return True
 
+    we_armed = set()            # 이 루프가 건 게이트(와이어러가 건 것과 구분)
+
+    def contract_of(tenant):
+        """(계약 몫, 현재 게이트 무장 여부). 사다리는 계약 대비 비율로 적용함
+        (절대값으로 적용하면 계약이 작은 작업의 몫이 오히려 커질 수 있음)."""
+        st = _get(f"{a.feeder_url}/feeder/status")
+        t = ((st or {}).get("tenants") or {}).get(tenant)
+        if not t:
+            return None, None
+        return t.get("contract", t.get("ratio")), bool(t.get("armed"))
+
     def actuate(lvl, agg_tenant, reason):
         # 관측 전용 모드 — 실행하지 않은 조치를 로그로 남김
         if a.observe_only:
             log(f"{time.time():.2f}", "OBSERVE-ONLY", agg_tenant,
                 f"lvl={lvl}", reason, "(actuate 생략)")
             return
+        # 0 단계 = 개입하지 않음 — 와이어러가 정한 상태를 유지함.
+        #   모든 GPU 파드는 계약 몫으로 게이트에 걸려 있는 것이 기본 상태이므로 여기서 게이트를 해제하지 않음
+        #   (해제하면 배치 작업이 계약보다 많이 사용하고, 이 프로세스가 종료되어도 해제 상태가 남음)
         if lvl == 0:
-            # NONE 으로 돌아갈 때 임대도 해제함 (release 만으로는 낮춘 ratio 가 남음)
+            # 임대를 해제하면 feeder 가 계약값으로 되돌림
             _post(f"{a.feeder_url}/feeder/ratios_release", {"tenants": [agg_tenant]})
-            _post(f"{a.feeder_url}/feeder/release", {"tenant": agg_tenant})
+            if agg_tenant in we_armed:            # 이 루프가 건 게이트만 해제함
+                we_armed.discard(agg_tenant)
+                _post(f"{a.feeder_url}/feeder/release", {"tenant": agg_tenant})
         else:
-            _post(f"{a.feeder_url}/feeder/arm", {"tenant": agg_tenant})
+            c, armed = contract_of(agg_tenant)
+            if c is None:
+                _warn_once("contract-" + str(agg_tenant),
+                           f"{agg_tenant} 의 계약 몫을 읽지 못했다 → 개입을 보내지 않는다(근거 없는 값을 보내지 않는다)")
+                return
+            if not armed:
+                we_armed.add(agg_tenant)
+                _post(f"{a.feeder_url}/feeder/arm", {"tenant": agg_tenant})
             _post(f"{a.feeder_url}/feeder/ratios",
-                  {"ratios": {agg_tenant: steps[lvl]}, "reason": reason,
+                  {"ratios": {agg_tenant: round(c * steps[lvl], 6)}, "reason": reason,
                    "lease_s": a.ratio_lease_s})
 
     def renew_lease(lvl, agg_tenant):
@@ -413,8 +436,11 @@ def main():
         갱신이 없으면 임대 만료로 개입이 해제되고, 프로세스가 중단되면 feeder 가 계약값으로 복귀함 (의도된 동작)."""
         if lvl <= 0:
             return
+        c, _ = contract_of(agg_tenant)
+        if c is None:
+            return                  # 조회 실패 시 갱신하지 않음 — 만료되면 feeder 가 계약값으로 되돌림
         _post(f"{a.feeder_url}/feeder/ratios",
-              {"ratios": {agg_tenant: steps[lvl]}, "reason": "lease-renew",
+              {"ratios": {agg_tenant: round(c * steps[lvl], 6)}, "reason": "lease-renew",
                "lease_s": a.ratio_lease_s})
 
     try:
@@ -487,11 +513,9 @@ def main():
                 last_agg = t
             if not last_agg:
                 continue  # aggressor 미등장 — 대상 없음
-            # 초기화: aggressor 를 능동 release → "평상시=제어없음=off"(Go 와이어러 arm 무효화).
-            # 미개입 상태에서도 자동 배선의 고정 arm 이 남아 손실이 생기지 않도록 처리함
+            # 처음 관측된 배치 작업에는 아무 명령도 보내지 않음
             if newly and level == 0:
-                actuate(0, last_agg, "init-release(NONE=off)")
-                log(f"{now:.2f}", "-", "-", 0, steps[0], transitions, "INIT_RELEASE")
+                log(f"{now:.2f}", "-", "-", 0, steps[0], transitions, "WATCH", last_agg)
 
             # 안전 기본값: victim 관측이 없거나 오래되면 보수 단계로 (WC 유지)
             if not vic or vic.get("p95_ms") is None:
@@ -672,10 +696,12 @@ def main():
             log(f"{now:.2f}", f"{p95:.1f}", f"{r:.2f}", level, steps[level], transitions, act,
                 (f"sym={sym:.3f}/abs={sym_abs:.3f}" if sym and sym_abs else "sym=NA"))
     finally:
-        # 종료 시 aggressor 원복(release) — 다음 실행에 영향이 남지 않게 함
+        # 종료 시 aggressor 를 원래 상태로 되돌림
+        #   와이어러가 건 게이트는 해제하지 않고 임대만 해제해 계약값으로 되돌림
         if last_agg:
             _post(f"{a.feeder_url}/feeder/ratios_release", {"tenants": [last_agg]})
-            _post(f"{a.feeder_url}/feeder/release", {"tenant": last_agg})
+            if last_agg in we_armed:
+                _post(f"{a.feeder_url}/feeder/release", {"tenant": last_agg})
         log(f"# END transitions={transitions}")
         lg.close()
 
