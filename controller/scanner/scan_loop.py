@@ -12,6 +12,8 @@ Go 와이어러(bless_feeder.go)가 `class`(선언)와 함께 `obs_class` 를 �
                  서로 다른 성격으로 판정함(경계 근처의 값이 흔들려도 판정이 바뀌지 않게 함)
   ③ 기록 형식    tracer 의 집계 모드(KTRACE_AGG_MS)를 읽음 — 1 s 창의 커널 이름별 합계.
                  파일을 처음부터 다시 읽지 않고 늘어난 부분만 읽음
+  ④ 이행 확인    관측만으로 게이트를 해제한 뒤(선언 없는 작업) 상대 작업의 커널 발사율이 해제 전보다
+                 FULFILL_DROP 넘게 줄면 되돌려 확인함. 해제가 원인이면 해당 조합은 다시 해제하지 않음
 
 상주 운용:
   · 실행 중인 작업만 대상으로 함(bless 소켓 연결 가능 여부). 종료된 작업의 기록은 삭제함
@@ -31,6 +33,7 @@ import re
 import socket
 import sys
 import time
+import urllib.request
 from collections import deque
 
 # ── 상수 ─────────────────────────────────────────────
@@ -43,6 +46,8 @@ CM_COMPUTE_MIN = 0.6   # 절대 경계(classify.py 와 같은 값): cm ≥ 0.6 �
 THETA = 0.24           # 조합 내 cm 차이 임계
 #   동종 조합의 차이(최대 0.150)와 이종 조합의 차이(최소 0.337) 사이의 가운데 값
 UNCERTAIN_MAX = 0.2    # 미분류 커널 시간이 이보다 많으면 근거 부족으로 처리
+FULFILL_DROP = 0.20    # 게이트 해제 후 상대 작업의 발사율이 해제 전의 80 % 아래로 내려가면 이행 실패로 판단
+#   성능 저하 20 % 초과 시 간섭으로 판단하는 기준과 같음(정상 이종 조합의 저하는 9~12 % 수준)
 LOG_MAX = 16 * 1024 * 1024   # 판정 로그 상한
 RAW_WARN = "tracer 가 집계 모드가 아니다(커널마다 한 줄) — 상주 분석 대상이 아니다. 플러그인 --tracer-agg-ms 를 확인하라"
 
@@ -256,14 +261,18 @@ def decide_labels(cms):
 
 
 class Scanner:
-    def __init__(self, sock_dir, log, now_fn=time.time, alive_fn=sock_alive, interval=2.0):
+    def __init__(self, sock_dir, log, now_fn=time.time, alive_fn=sock_alive, status_fn=None,
+                 interval=2.0):
         self.sock_dir = sock_dir
         self.log = log
         self.now = now_fn
         self.alive = alive_fn
+        self.status = status_fn       # → {tenant: armed(bool)} 또는 None(조회 실패)
         self.interval = interval
         self.readers = {}
         self.last_label = {}
+        self.blocked = None           # 이행 실패로 차단한 조합(frozenset) — 구성이 바뀌면 해제됨
+        self.episode = None           # 현재 게이트를 해제한 조합의 기준선
         self.warned = set()
         self.n_scan = 0
         self.fresh_s = 2.0 + 2 * interval   # tracer 창 1 s + 플러시 여유 1 s + 스캔 주기 × 2
@@ -287,6 +296,15 @@ class Scanner:
                 os.remove(os.path.join(d, f))
             except OSError:
                 pass
+
+    @staticmethod
+    def _declared(d):
+        """선언 class(와이어러가 읽는 파일과 같음). 없으면 빈 문자열."""
+        try:
+            c = open(os.path.join(d, "class")).read().strip()
+        except OSError:
+            return ""
+        return c if c in ("compute", "memory") else ""
 
     def _extras(self, t, d, gate, now):
         """반복 주기 · 메모리 최고치. 값이 없으면 None(0 으로 채우지 않음)."""
@@ -354,6 +372,28 @@ class Scanner:
                 gate[t] = "passed"
                 cms[t] = w["cm"]
         labels = decide_labels(cms)
+        members = frozenset(live)
+        if self.blocked is not None and self.blocked != members:
+            self.log("이행 후퇴 해제 — 작업 구성이 바뀌었다(%s → %s)" % (sorted(self.blocked), sorted(members)))
+            self.blocked = None
+        # 관측만으로 해제되는 작업 = 선언이 없고 메모리 집약으로 판정된 작업.
+        #   선언(memory)으로 해제된 작업은 와이어러가 선언에 따라 처리하므로 대상이 아님
+        declared = {t: self._declared(d) for t, d in live.items()}
+
+        def obs_relaxed(lb):
+            return {t for t, l in lb.items() if l == "MEMORY_BOUND" and not declared.get(t)}
+
+        note = ""
+        relaxed = obs_relaxed(labels)
+        gated = {t for t in members if t not in relaxed and stats.get(t)}
+        if self.blocked != members:
+            self._fulfillment(now, members, relaxed, gated, stats)
+        verifying = self.episode is not None and self.episode.get("phase") == "verify"
+        if relaxed and (self.blocked == members or verifying):
+            # 해제 근거(MEMORY_BOUND)만 철회함 — REVERT 는 와이어러가 즉시 되돌리는 표시임(UNKNOWN 은 몇 번 유예함).
+            #   연산 집약 판정은 유지함(잘못된 memory 선언을 되돌리는 근거)
+            labels = {t: ("REVERT" if t in relaxed else l) for t, l in labels.items()}
+            note = "fulfillment-verify" if self.blocked != members else "fulfillment-fallback"
         hi = max(cms.values()) if cms else None
         for t, d in live.items():
             lab = labels.get(t, "UNKNOWN")
@@ -368,17 +408,94 @@ class Scanner:
                     "window_s": WINDOW_S, "rule": "pair-diff+absolute",
                     "peers": len(cms), "hi_cm": round(hi, 4) if hi is not None else None,
                     **self._extras(t, d, gate[t], now),
-                    "theta": THETA, "ts": round(now, 3)}
+                    "theta": THETA, "note": note, "ts": round(now, 3)}
             try:
                 self._write(d, lab, meta)
             except OSError as e:
                 self._warn("write-" + t, "%s: obs_class 를 쓰지 못했다(%r)" % (t, e))
             if self.last_label.get(t) != (lab, gate[t]):
                 self.last_label[t] = (lab, gate[t])
-                self.log("%.2f\t%s\t%s\tgate=%s\tcm=%s\tn=%s\tcover=%s\tpeers=%d"
+                self.log("%.2f\t%s\t%s\tgate=%s\tcm=%s\tn=%s\tcover=%s\tpeers=%d%s"
                          % (now, t, lab, gate[t], meta["cm"], meta["n_kernels"], meta["coverage"],
-                            len(cms)))
+                            len(cms), ("\t" + note) if note else ""))
         return {"live": len(live), "passed": len(cms), "labels": labels, "gate": gate, "stats": stats}
+
+    def _fulfillment(self, now, members, relaxed, gated, stats):
+        """④ 이행 확인 — 관측으로 게이트를 해제한 것이 상대 작업을 저하시키는지 확인함.
+
+        base    해제 전: 게이트가 걸린 작업의 커널 발사율을 기준선으로 계속 갱신함
+        relaxed 해제 후 한 창이 지나면 기준선과 비교함. (1−FULFILL_DROP) 아래가 한 창만큼 이어지면 verify 로 전환함
+        verify  게이트를 다시 걸고 한 창 뒤의 발사율을 해제 상태의 발사율과 비교함.
+                해제가 원인이면 해당 조합을 차단하고(구성이 바뀔 때까지), 되돌려도 빨라지지 않으면
+                그 값을 새 기준선으로 삼아 다시 해제할 수 있게 함
+          확인 단계를 두는 이유: 시작 직후에는 쌓인 크레딧으로 몫보다 빠르게 실행되어 기준선이 높게
+          측정될 수 있음"""
+        if not relaxed or not gated:
+            if self.episode is None or self.episode["phase"] != "verify" or self.episode["members"] != members:
+                self.episode = None
+            return
+        rate = {t: stats[t]["kernels_per_s"] for t in gated if stats.get(t) and stats[t]["kernels_per_s"] > 0}
+        ep = self.episode
+        if ep is None or ep["members"] != members or ep["relaxed"] != relaxed:
+            self.episode = {"members": members, "relaxed": set(relaxed), "phase": "base", "base": rate,
+                            "at": None, "below_since": None, "slow": None}
+            return
+        armed = None
+        if self.status is not None:
+            try:
+                armed = self.status()
+            except Exception as e:
+                self._warn("status", "feeder 상태 조회 실패(%r) — 이행 후퇴 판정을 건너뛴다" % (e,))
+        if armed is None:
+            return
+        if ep["phase"] == "base":
+            if any(armed.get(t) is False for t in relaxed):
+                ep.update(phase="relaxed", at=now, below_since=None)
+            else:
+                ep["base"] = rate     # 아직 해제 전 — 기준선을 최신 창으로 갱신함
+            return
+        if ep["phase"] == "verify":
+            if any(armed.get(t) is False for t in relaxed):
+                ep["at"] = None       # 아직 되돌려지지 않음
+                return
+            if ep["at"] is None:
+                ep["at"] = now
+            if now - ep["at"] < WINDOW_S + 1.0:
+                return                # 되돌린 뒤의 값으로 창이 채워질 때까지 대기
+            hurt = [(t, v, rate.get(t)) for t, v in ep["slow"].items()
+                    if rate.get(t) and v < (1.0 - FULFILL_DROP) * rate[t]]
+            if hurt:
+                t, v, r2 = hurt[0]
+                self.blocked = members
+                self.episode = None
+                self.log("이행 후퇴 확정 — %s 의 커널 발사율이 풀려 있을 때 %.0f/s, 되돌리니 %.0f/s(%.0f %%). "
+                         "이 조합(%s)에는 다시 풀지 않는다" % (t, v, r2, v / r2 * 100, sorted(members)))
+            else:
+                self.log("이행 후퇴 취소 — 되돌려도 빨라지지 않았다(풀림 %s → 되돌림 %s /s). 풀기와 무관한 감속으로 보고 "
+                         "다시 풀 수 있게 한다" % ({t: round(v) for t, v in ep["slow"].items()}, {t: round(v) for t, v in rate.items()}))
+                ep.update(phase="base", base=rate, at=None, below_since=None, slow=None)
+            return
+        # phase == relaxed
+        if now - ep["at"] < WINDOW_S:
+            return                    # 해제 뒤의 값으로 창이 채워질 때까지 대기
+        low = {t: rate[t] for t in rate if ep["base"].get(t) and rate[t] < (1.0 - FULFILL_DROP) * ep["base"][t]}
+        if not low:
+            ep["below_since"] = None
+        elif ep["below_since"] is None:
+            ep["below_since"] = now
+        elif now - ep["below_since"] >= WINDOW_S:
+            t = min(low, key=lambda x: low[x] / ep["base"][x])
+            self.log("이행 의심 — %s 의 커널 발사율이 풀기 전 %.0f/s → %.0f/s(%.0f %%, %.0f s 지속). 되돌려 놓고 확인한다"
+                     % (t, ep["base"][t], low[t], low[t] / ep["base"][t] * 100, now - ep["below_since"]))
+            ep.update(phase="verify", at=None, slow=low, below_since=None)
+
+
+def feeder_armed(url):
+    def f():
+        with urllib.request.urlopen(url + "/feeder/status", timeout=1.5) as r:
+            d = json.load(r)
+        return {n: bool(t.get("armed")) for n, t in d.get("tenants", {}).items()}
+    return f
 
 
 # ── 누적 분류(--mode cumulative) ───────────────
@@ -452,6 +569,7 @@ def main():
     ap.add_argument("--interval", type=float, default=2.0)
     ap.add_argument("--log", default=os.environ.get("KRAKEN_SCAN_LOG", "/tmp/kraken_scan_loop.log"))
     ap.add_argument("--duration", type=float, default=0)
+    ap.add_argument("--feeder-url", default=os.environ.get("KRAKEN_CTRL", "http://127.0.0.1:8090"))
     ap.add_argument("--mode", default="window", choices=["window", "cumulative"],
                     help="window = 상주판(집계 기록 · 최근 창). cumulative = 이전 누적 분류(재현용)")
     a = ap.parse_args()
@@ -474,7 +592,7 @@ def main():
 
     log("# START mode=%s sock=%s window=%ss gate_kernels=%d theta=%s interval=%ss"
         % (a.mode, a.sock_dir, WINDOW_S, GATE_KERNELS, THETA, a.interval))
-    sc = Scanner(a.sock_dir, log, interval=a.interval)
+    sc = Scanner(a.sock_dir, log, status_fn=feeder_armed(a.feeder_url), interval=a.interval)
     t0 = time.time()
     beat = 0
     try:
