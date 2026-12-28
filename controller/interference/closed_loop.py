@@ -263,6 +263,7 @@ def main():
     #   --victim-p95-base 를 지정하면 그 값을 사용함 (비교용)
     base = a.victim_p95_base
     self_base = {}          # tenant/name → 자기 기준 p95
+    n_gpu = [None]          # feeder 에 등록된 GPU 테넌트 수(None = 모름)
     base_locked = [False]
     lg = open(a.log, "a")
     def log(*x):
@@ -370,7 +371,12 @@ def main():
         return (st.get("tenants", {}).get(tenant) or {}).get("sock")
 
     def actuate_space(lvl, agg_tenant, reason):
-        """2단계 — aggressor 의 TPC 몫을 줄임 (QMD 모드에서만 유효)."""
+        """2단계 — aggressor 의 TPC 몫을 줄임. QMD 모드에서만 유효함."""
+        # 관측 전용이면 공간 몫도 보내지 않음(actuate 와 같은 규칙)
+        if a.observe_only:
+            log(f"{time.time():.2f}", "OBSERVE-ONLY", agg_tenant,
+                f"space_lvl={lvl}", reason, "(actuate_space 생략)")
+            return False
         sock = _sock_of(agg_tenant)
         if not sock:
             print(f"[loop][경고] 2단계: {agg_tenant} 소켓을 찾지 못해 공간 재조정을 "
@@ -436,6 +442,10 @@ def main():
         갱신이 없으면 임대 만료로 개입이 해제되고, 프로세스가 중단되면 feeder 가 계약값으로 복귀함 (의도된 동작)."""
         if lvl <= 0:
             return
+        # 관측 전용에서는 임대 갱신도 보내지 않음 — 보내면 무장된 aggressor 의 몫이
+        #   사다리 값으로 바뀜
+        if a.observe_only:
+            return
         c, _ = contract_of(agg_tenant)
         if c is None:
             return                  # 조회 실패 시 갱신하지 않음 — 만료되면 feeder 가 계약값으로 되돌림
@@ -487,8 +497,11 @@ def main():
                 try:
                     st = json.load(urllib.request.urlopen(
                         a.feeder_url + "/feeder/status", timeout=2))
-                    tens = set(st.get("tenants", {}))
-                    # 신호 유무 = 최신 obs 파일 존재 여부 (역할 분류와 무관)
+                    # NPU 요청 게이트의 테넌트는 GPU 간섭과 무관하므로 GPU 테넌트만 집계함
+                    tens = {n for n, t in st.get("tenants", {}).items()
+                            if t.get("resource", "gpu") == "gpu"}
+                    n_gpu[0] = len(tens)
+                    # 신호 유무는 obs 파일의 존재(최신 여부)로 판단하며 역할 분류와는 무관함
                     seen = set()
                     for _p in glob.glob(os.path.join(a.sync_dir, "obs_*.json")):
                         try:
@@ -505,6 +518,23 @@ def main():
                                    f"응답 시간 신호 없는 파드 {len(nosig)}개 — 개입 대상 아님: {nosig}")
                 except Exception:
                     pass
+
+            gpu_ten = {}
+            if vic:
+                st = _get(f"{a.feeder_url}/feeder/status")
+                gpu_ten = {n: t for n, t in ((st or {}).get("tenants") or {}).items()
+                           if t.get("resource", "gpu") == "gpu"}
+                n_gpu[0] = len(gpu_ten) if st else None
+
+            # ── 배치 쪽이 응답 시간을 보고하지 않는 경우 ─────────────────
+            #   보호 대상 외에 게이트가 걸린 GPU 작업이 하나뿐이면 그 작업을 조정 대상으로 함
+            #   (둘 이상이면 원인을 특정할 수 없으므로 개입하지 않음)
+            agg_inferred = False
+            if vic and agg is None and _HEALTH.get("multi_agg", 0) == 0 and (n_gpu[0] or 0) >= 2:
+                cand = [n for n, t in gpu_ten.items()
+                        if n != vic.get("tenant") and (t.get("armed") or n in we_armed)]
+                if len(cand) == 1:
+                    agg, agg_inferred = {"tenant": cand[0], "name": cand[0], "p95_ms": None}, True
 
             newly = False
             if agg:
@@ -528,7 +558,7 @@ def main():
             p95 = vic["p95_ms"]
             # 기준선 확정(BASE_LOCK)은 r 계산보다 먼저 수행해야 함 (base 가 None 으로 시작하므로)
             ap95_pre = (agg or {}).get("p95_ms")
-            if not base_locked[0] and level == 0 and p95 and ap95_pre:
+            if not base_locked[0] and level == 0 and p95 and (ap95_pre or agg_inferred):
                 vk0 = (vic.get("name") or vic.get("tenant") or "vic")
                 ak0 = ((agg or {}).get("name") or (agg or {}).get("tenant") or "agg")
                 self_base[vk0] = p95; self_base[ak0] = ap95_pre
@@ -536,7 +566,14 @@ def main():
                 if base is None:
                     base = p95
                 log(f"{now:.2f}", "BASE_LOCK", f"{vk0}={p95:.1f}ms",
-                    f"{ak0}={ap95_pre:.1f}ms", f"r_base={base:.1f}", "-", "-", "-")
+                    f"{ak0}={ap95_pre:.1f}ms" if ap95_pre else f"{ak0}=신호 없음", f"r_base={base:.1f}", "-", "-", "-")
+            elif base_locked[0] and level == 0 and ap95_pre:
+                # 배치 작업은 등록된 뒤에 첫 응답 시간을 보고하므로, 배치 쪽 기준선은 첫 신호가 온 시점에 설정함.
+                #   기준선이 없으면 대칭 판정이 저하율이 아닌 지연의 절대값을 비교하게 되어 항상 비대칭으로 판정됨
+                ak0 = (agg.get("name") or agg.get("tenant") or "agg")
+                if not self_base.get(ak0):
+                    self_base[ak0] = ap95_pre
+                    log(f"{now:.2f}", "BASE_LOCK", f"{ak0}={ap95_pre:.1f}ms", "배치 쪽 첫 신호", "-", "-", "-", "-")
             if base is None:
                 # 두 관측이 모두 모이지 않음 — 판정 보류 (경고 출력)
                 _warn_once("base_wait", "기준선 미확정(관측 2개 대기 중) → 판정 보류")
@@ -570,7 +607,20 @@ def main():
                         sym = max(dv, da) / min(dv, da)
                 if sym is None:
                     sym = sym_abs                              # 기준 미확정 구간 폴백
-            if (sym_locked[0] is None and level == 0 and sym is not None
+            # 임계 초과의 지속 시간(순간적인 증가는 무시) — 아래 대칭 판정과 개입에 함께 사용함
+            if r > a.k_intervene:
+                if above_since is None:
+                    above_since = now
+            else:
+                above_since = None
+            sustained = above_since is not None and (now - above_since) >= a.intervene_hold
+            # 판정 시점 = 임계 초과가 intervene_hold 만큼 지속된 때.
+            #   두 작업의 신호는 도착 시점이 다르므로(0.5 s 주기) 초과 직후에 판정하면 한쪽만 저하된 것으로 잘못 볼 수
+            #   있고, 저하가 시작되기 전에 판정하면 항상 대칭으로 확정됨
+            if (sym_locked[0] is None and level == 0 and sustained and agg_inferred
+                    and base_lock_t[0] is not None):
+                sym_locked[0] = False          # 배치 쪽 응답 시간 신호가 없음 — 비교할 값이 없으므로 기존 사다리 적용
+            if (sym_locked[0] is None and level == 0 and sym is not None and sustained
                     and base_lock_t[0] is not None
                     and (now - base_lock_t[0]) >= SYM_DECIDE_AFTER_S):
                 sym_locked[0] = (sym <= SYMMETRY_RATIO)
@@ -609,9 +659,10 @@ def main():
                             transitions, "SYM_PROMOTE-3")
                     continue
                 continue
-            # 비대칭으로 확정되면 아래 기존 로직이 그대로 동작함
-            if sym_locked[0] is None:
-                # 대칭 판정 확정 전에는 사다리를 내리지 않음 (개입이 대칭성을 깨뜨리므로)
+            # 비대칭으로 확정되면 아래 기존 절차를 그대로 적용함
+            if sym_locked[0] is None and r > a.k_intervene:
+                # 대칭 판정이 확정되기 전에는 사다리를 내리지 않음 — 개입 자체가
+                # 대칭 여부를 바꾸기 때문임
                 log(f"{now:.2f}", f"{p95:.1f}", f"{r:.2f}", level, steps[level],
                     transitions, "SYM_WAIT",
                     (f"sym={sym:.3f}/abs={sym_abs:.3f}" if sym and sym_abs else "sym=NA"))
@@ -628,16 +679,12 @@ def main():
                     (f"sym={sym:.3f}/abs={sym_abs:.3f}" if sym and sym_abs else "sym=NA"))
                 time.sleep(a.interval); continue
 
-            # 개입: 임계 초과가 intervene_hold 초 이상 지속되어야 제한함 (순간 스파이크 무시)
-            if r > a.k_intervene:
-                if above_since is None:
-                    above_since = now
-            else:
-                above_since = None
-            sustained = above_since is not None and (now - above_since) >= a.intervene_hold
-            # 3단계 승격 — 사다리 끝(level=max)에서도 저하가 지속되면 시간 축으로는 해소 불가. 재배치를 추천함
-            # 2단계 — 시간 사다리 끝에서 SPACE_AFTER_S 지속 시 공간 제한
-            #   시간 축이 최저 단계(steps[-1])로 고정된 상태에서만 공간을 조정함 (동시에 내리면 과도하게 줄어듦)
+            # 개입: 임계 초과가 intervene_hold 초 이상 지속될 때만 축소함(순간적인 증가는 무시)
+            #   (above_since · sustained 는 위 대칭 판정에서 계산함)
+            # 3단계 — 사다리 끝(level=max)에서도 저하가 지속되면 시간 축으로는 해소할 수 없음.
+            #   공간 축은 실행 중 재설정할 수 없으므로 재배치를 권고함
+            # 2단계 — 시간 사다리 끝에서 SPACE_AFTER_S 지속 시 공간 몫을 줄임.
+            #   시간 축이 최저 단계(steps[-1])로 고정된 상태에서만 공간을 조정해 과도한 축소를 막음
             if (sustained and level >= len(steps) - 1
                     and above_since is not None
                     and (now - above_since) >= SPACE_AFTER_S
@@ -697,8 +744,9 @@ def main():
                 (f"sym={sym:.3f}/abs={sym_abs:.3f}" if sym and sym_abs else "sym=NA"))
     finally:
         # 종료 시 aggressor 를 원래 상태로 되돌림
-        #   와이어러가 건 게이트는 해제하지 않고 임대만 해제해 계약값으로 되돌림
-        if last_agg:
+        # 관측 전용은 변경한 것이 없으므로 되돌리지 않음(release 를 보내면 와이어러가 건 게이트가 해제됨).
+        #   개입 모드에서도 와이어러가 건 게이트는 해제하지 않고 임대만 해제해 계약값으로 되돌림
+        if last_agg and not a.observe_only:
             _post(f"{a.feeder_url}/feeder/ratios_release", {"tenants": [last_agg]})
             if last_agg in we_armed:
                 _post(f"{a.feeder_url}/feeder/release", {"tenant": last_agg})
