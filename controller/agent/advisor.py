@@ -59,6 +59,24 @@ CTRL = os.environ.get("KRAKEN_CTRL", "http://127.0.0.1:8090")
 POLL_S = float(os.environ.get("KRAKEN_AGENT_POLL_S", "15"))
 
 
+SOCK_DIR = os.environ.get("KRAKEN_SOCK_DIR", "/var/lib/kraken/socks")
+OBS_MAX_AGE_S = 6.0      # 분석 결과의 유효 시간 — 와이어러(obsMaxAge)와 같은 값
+_OBS2CLS = {"COMPUTE_BOUND": "compute", "MEMORY_BOUND": "memory"}
+
+
+def _analysis(tenant):
+    """상주 분석기(scan_loop)의 최근 판정. 없거나 유효 시간이 지났으면 None."""
+    p = os.path.join(SOCK_DIR, tenant, "obs_meta.json")
+    try:
+        if time.time() - os.stat(p).st_mtime > OBS_MAX_AGE_S:
+            return None
+        with open(p) as f:
+            m = json.load(f)
+    except (OSError, ValueError):
+        return None
+    return {k: m.get(k) for k in ("classification", "cm", "gate", "period_s", "gpu_mem_peak_mb", "note")}
+
+
 class ObserveError(Exception):
     """수집 실패 — 판정을 중단함. 이전 상태로 권고하지 않음."""
 
@@ -126,6 +144,14 @@ def observe():
             cls[labels["tenant"]] = labels["class"]
     for s in slices:
         s["class"] = cls.get(s["tenant"])                  # 선언 없으면 None
+        s["analysis"] = _analysis(s["tenant"])             # 분석기 판정(없으면 None)
+        # 배치 판단에 사용하는 성격 = 선언, 선언이 없으면 관측(와이어러 effectiveClass 와 같은 순서)
+        s["class_eff"] = s["class"] or _OBS2CLS.get((s["analysis"] or {}).get("classification"))
+    try:                                                   # 상시 기능의 스위치 상태 — 조회 실패 시 None
+        fs = _get("/feeder/status", json.loads)
+        sw = {"redist": (fs.get("redist") or {}).get("on"), "time_wc": fs.get("time_wc")}
+    except ObserveError:
+        sw = {"redist": None, "time_wc": None}
 
     st = {
         "ts": round(time.time(), 3),
@@ -136,11 +162,16 @@ def observe():
         "allocation_ratio": c["allocation_ratio"],
         "interference_zone": one("kraken_node_interference_zone"),
         "npu_cores_available": one("kraken_node_npu_cores_available"),
+        "mb_per_lsu": (dev.get("memory") or {}).get("mb_per_lsu"),
         "slices": slices,
         "n_slices": len(slices),
         "declared": {s["tenant"]: s["class"] for s in slices if s["class"]},
-        "has_victim": any(s["class"] == "memory" for s in slices),
-        "has_aggressor": any(s["class"] == "compute" for s in slices),
+        # 이종 조합 판단은 선언 + 관측으로, 보호 대상 작업은 선언으로만 정함
+        "observed": {s["tenant"]: s["class_eff"] for s in slices if not s["class"] and s["class_eff"]},
+        "has_victim": any(s["class_eff"] == "memory" for s in slices),
+        "has_aggressor": any(s["class_eff"] == "compute" for s in slices),
+        "victim_declared": any(s["class"] == "memory" for s in slices),
+        "switches": sw,
         # 활용률은 측정값이므로 관측으로 얻을 수 없음 — 추정하지 않음
         "utilization_pct": None,
     }
@@ -203,7 +234,7 @@ def decide(st, goal):
                    "총 할당률 %.3f < %.2f — 경합 없음" % (ar, TH["zone_transition"])))
 
     if goal == "latency":
-        if st["has_victim"]:
+        if st["victim_declared"]:
             ev.append(("지켜줄 작업 선언 있음",
                        "class=memory 선언: %s"
                        % [t for t, c in st["declared"].items() if c == "memory"]))
@@ -363,9 +394,29 @@ def main():
     ap.add_argument("--cores", default="40-47",
                     help="taskset 코어 고정 범위 — 워크로드 발사율 보호")
     ap.add_argument("--log", default="")
+    ap.add_argument("--goal-file", default="",
+                    help="있으면 매 주기 이 파일의 목표(한 단어)를 읽는다")
     a = ap.parse_args()
 
     lg = open(a.log, "a") if a.log else None
+    goals = ("throughput", "latency", "fair", "placement")
+    warned_goal = [None]
+
+    def cur_goal():
+        if not a.goal_file:
+            return a.goal
+        try:
+            g = open(a.goal_file).read().strip()
+        except OSError:
+            return a.goal                 # 파일 없음 = 기본 목표
+        if g in goals:
+            return g
+        if warned_goal[0] != g:           # 알 수 없는 목표는 경고 후 기본 목표 사용
+            warned_goal[0] = g
+            print("[agent][경고] 목표 파일 %s 의 값 %r 은 모르는 목표다(%s) → 기본 목표 %s 사용"
+                  % (a.goal_file, g, "|".join(goals), a.goal), flush=True)
+        return a.goal
+
 
     def emit(rec):
         print(rec["text"], flush=True)
@@ -374,8 +425,9 @@ def main():
             lg.flush()
 
     while True:
+        goal = cur_goal()
         try:
-            emit(advise(a.goal, a.llm, a.model, a.threads, a.cores))
+            emit(advise(goal, a.llm, a.model, a.threads, a.cores))
         except ObserveError as e:
             # 수집 실패 시 권고를 중단함 (이전 상태로 권고하지 않음)
             msg = "[권고 중단] 관측 수집 실패: %s — 판정하지 않는다(옛 상태로 권고 금지)" % e
