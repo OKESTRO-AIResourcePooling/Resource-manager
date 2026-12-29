@@ -15,6 +15,7 @@
 동작 on/off = 이 데몬의 기동/종료. 광고 · 플러그인은 변경하지 않음.
 """
 import argparse, glob, json, os, signal, threading, time, urllib.request
+from collections import deque
 from http.server import BaseHTTPRequestHandler, HTTPServer
 
 # SIGTERM 수신 시에도 finally(원복: ratios_release + release)가 실행되도록 SystemExit 로 변환함
@@ -72,6 +73,7 @@ SYM_IMPROVE = 0.05         # '개선' 기준: victim p95 가 5% 이상 낮아져
 #   근거: 회차 간 p95 편차(약 2%)의 약 3배를 개선 기준으로 두어 우연한 변동을 개선으로 오판하지 않음
 
 _WARNED = set()
+_WATCHED_VIC = [None]      # 현재 보호 대상 작업 (이름, 테넌트)
 
 
 def _warn_once(key, msg):
@@ -168,7 +170,7 @@ def read_obs(sync_dir, stale_s, base_p95=None, p95_fallback=False):
     now = time.time()
     vic, agg = None, None
     fresh = []
-    aggs = []
+    aggs, vics = [], []
     for p in glob.glob(os.path.join(sync_dir, "obs_*.json")):
         try:
             with open(p) as f:
@@ -182,11 +184,19 @@ def read_obs(sync_dir, stale_s, base_p95=None, p95_fallback=False):
         #   선언이 없으면 obs json 의 class 로 폴백 (선언 파일은 libbless 가 같은 env 로 기록하므로 정상 경로에서는 일치함)
         cls = _declared_class(o.get("tenant")) or o.get("class")
         if cls == "memory":
-            vic = o
+            vics.append(o)
         elif cls == "compute":
             agg = o
             aggs.append(o)
-    # 배치(compute) 측이 둘 이상이면 개입 규칙이 정해져 있지 않으므로 개입하지 않음 (이벤트 · 로그만)
+    # 배치 작업이 둘 이상이면 원인을 특정할 근거가 없으므로 개입하지 않음
+    # 보호 대상이 둘 이상이면 기존 대상을 유지하고, 없으면 이름순 첫 번째를 선택함
+    #   (디렉터리 순서에 따라 대상이 바뀌지 않게 함)
+    if vics:
+        vics.sort(key=lambda o: str(o.get("name") or o.get("tenant")))
+        vic = next((o for o in vics if (o.get("name"), o.get("tenant")) == _WATCHED_VIC[0]), vics[0])
+        if len(vics) > 1:
+            _warn_once("multi_vic-%d" % len(vics),
+                       f"지킬 작업이 {len(vics)}개 — 한 번에 하나만 지켜본다(지금 {vic.get('name')})")
     if len(aggs) > 1:
         _warn_once("multi_agg",
                    f"배치(compute) 측이 {len(aggs)}개 — 개입 규칙 미확립이라 "
@@ -264,12 +274,30 @@ def main():
     base = a.victim_p95_base
     self_base = {}          # tenant/name → 자기 기준 p95
     n_gpu = [None]          # feeder 에 등록된 GPU 테넌트 수(None = 모름)
+    solo = {}               # 이름 → 단독 실행 시의 p95 표본(최근 10 s)
     base_locked = [False]
     lg = open(a.log, "a")
+    lgf = [lg]
+    last_line = [None, 0]
+
     def log(*x):
+        # 상주 로그 — (ㄱ) 상한(16 MB)을 넘으면 .1 로 넘김 (ㄴ) 같은 상태("hold")가 이어지면
+        #   10 s 에 한 번만 기록함
         line = "\t".join(str(i) for i in x)
-        lg.write(line + "\n"); lg.flush()
+        key = tuple(str(i) for i in x[3:]) if len(x) > 6 else None
+        if key is not None and x[6] in ("hold", "FROZEN(handed-off)", "SYM_WAIT"):
+            key = (x[3], x[6])
+            if key == last_line[0] and time.time() - last_line[1] < 10.0:
+                return
+        last_line[0], last_line[1] = key, time.time()
+        f = lgf[0]
+        f.write(line + "\n"); f.flush()
         print("[loop] " + line, flush=True)
+        try:
+            if f.tell() > 16 * 1024 * 1024:
+                f.close(); os.replace(a.log, a.log + ".1"); lgf[0] = open(a.log, "a")
+        except OSError:
+            pass
 
     if a.health_port:
         _HEALTH["started_at"] = round(time.time(), 3)
@@ -482,8 +510,8 @@ def main():
                         "기준선·사다리·대칭 판정 폐기(새 세대)")
                 name_gen[nm] = gen
             if gen_reset:
-                self_base.clear()
-                base = a.victim_p95_base          # 외부 주입값이 아니면 다시 설정
+                self_base.clear(); solo.clear()
+                base = a.victim_p95_base          # 외부 주입값 외에는 다시 측정함
                 base_locked[0] = False; base_lock_t[0] = None
                 sym_locked[0] = None; sym_tried[0] = False; sym_p95_at_try[0] = None
                 sym_promoted[0] = False; handed_off[0] = False
@@ -519,12 +547,37 @@ def main():
                 except Exception:
                     pass
 
+            # ── 보호 대상 변경 ─────────────────────────────────
+            #   이전 작업의 기준선을 새 작업에 적용하면 저하율을 잘못 판단하므로 기준선을 다시 측정함
+            #   (세대 감지(GEN_RESET)는 같은 이름의 교체만 처리함)
+            if vic:
+                vid = (vic.get("name"), vic.get("tenant"))
+                if vid != _WATCHED_VIC[0]:
+                    if _WATCHED_VIC[0] is not None:
+                        if level > 0 and last_agg:
+                            actuate(0, last_agg, "victim-changed")
+                        level = 0; above_since = None; below_since = None; last_change = now
+                        base = a.victim_p95_base
+                        base_locked[0] = False; base_lock_t[0] = None
+                        sym_locked[0] = None; sym_tried[0] = False; sym_p95_at_try[0] = None
+                        sym_promoted[0] = False; handed_off[0] = False
+                        log(f"{now:.2f}", "VICTIM_CHANGED", _WATCHED_VIC[0][0], "→", vid[0], "기준선 새로 잡음", "-", "-")
+                    _WATCHED_VIC[0] = vid
+
+            # ── 보호 대상의 단독 기준선 ───────────────────────────
+            #   두 작업이 함께 실행된 뒤의 값을 기준으로 삼으면 이미 저하된 값이 기준이 되므로,
+            #   GPU 에 해당 작업만 있는 동안(feeder 등록 1개)의 p95 를 모아 기준으로 사용함.
+            #   단독 구간이 없으면 함께 관측된 시점의 값을 사용하고 로그에 출처를 남김.
+            #   작업 수는 보호 대상이 있는 동안 매 주기 새로 조회함
             gpu_ten = {}
             if vic:
                 st = _get(f"{a.feeder_url}/feeder/status")
                 gpu_ten = {n: t for n, t in ((st or {}).get("tenants") or {}).items()
                            if t.get("resource", "gpu") == "gpu"}
                 n_gpu[0] = len(gpu_ten) if st else None
+            if vic and vic.get("p95_ms") and agg is None and level == 0 and n_gpu[0] == 1:
+                k = vic.get("name") or vic.get("tenant") or "vic"
+                solo.setdefault(k, deque(maxlen=20)).append(vic["p95_ms"])     # 0.5 s 주기 × 20 = 최근 10 s
 
             # ── 배치 쪽이 응답 시간을 보고하지 않는 경우 ─────────────────
             #   보호 대상 외에 게이트가 걸린 GPU 작업이 하나뿐이면 그 작업을 조정 대상으로 함
@@ -540,6 +593,14 @@ def main():
             if agg:
                 t = agg.get("tenant")
                 newly = (t != last_agg)
+                if newly and last_agg is not None:
+                    # 배치 작업이 바뀜 — 이전 작업에 대한 개입을 이어받지 않음
+                    if level > 0:
+                        actuate(0, last_agg, "aggressor-changed")
+                    level = 0; above_since = None; below_since = None; last_change = now
+                    base_locked[0] = False; base_lock_t[0] = None
+                    sym_locked[0] = None; sym_tried[0] = False; sym_p95_at_try[0] = None
+                    sym_promoted[0] = False; handed_off[0] = False
                 last_agg = t
             if not last_agg:
                 continue  # aggressor 미등장 — 대상 없음
@@ -561,12 +622,18 @@ def main():
             if not base_locked[0] and level == 0 and p95 and (ap95_pre or agg_inferred):
                 vk0 = (vic.get("name") or vic.get("tenant") or "vic")
                 ak0 = ((agg or {}).get("name") or (agg or {}).get("tenant") or "agg")
-                self_base[vk0] = p95; self_base[ak0] = ap95_pre
+                sv = sorted(solo.get(vk0) or [])
+                own = sv[len(sv) // 2] if len(sv) >= 5 else None     # 표본 5개(2.5 s) 미만이면 사용하지 않음
+                self_base[vk0] = own or p95; self_base[ak0] = ap95_pre
                 base_locked[0] = True; base_lock_t[0] = now
-                if base is None:
+                if own and a.victim_p95_base is None:
+                    base = own            # 가장 최근의 단독 구간을 우선함(요청 특성이 바뀌었을 수 있음)
+                elif base is None:
                     base = p95
-                log(f"{now:.2f}", "BASE_LOCK", f"{vk0}={p95:.1f}ms",
-                    f"{ak0}={ap95_pre:.1f}ms" if ap95_pre else f"{ak0}=신호 없음", f"r_base={base:.1f}", "-", "-", "-")
+                _HEALTH["base_source"] = "단독 구간" if own else "같이 돌기 시작한 순간(이미 느려진 값일 수 있음)"
+                log(f"{now:.2f}", "BASE_LOCK", f"{vk0}={(own or p95):.1f}ms",
+                    f"{ak0}={ap95_pre:.1f}ms" if ap95_pre else f"{ak0}=신호 없음", f"r_base={base:.1f}",
+                    f"출처={_HEALTH['base_source']}", f"단독표본={len(sv)}", "-")
             elif base_locked[0] and level == 0 and ap95_pre:
                 # 배치 작업은 등록된 뒤에 첫 응답 시간을 보고하므로, 배치 쪽 기준선은 첫 신호가 온 시점에 설정함.
                 #   기준선이 없으면 대칭 판정이 저하율이 아닌 지연의 절대값을 비교하게 되어 항상 비대칭으로 판정됨
@@ -751,7 +818,7 @@ def main():
             if last_agg in we_armed:
                 _post(f"{a.feeder_url}/feeder/release", {"tenant": last_agg})
         log(f"# END transitions={transitions}")
-        lg.close()
+        lgf[0].close()
 
 
 if __name__ == "__main__":
