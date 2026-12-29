@@ -32,25 +32,27 @@ TH = {
     "util_live_pct": 76.2,
     "retention_live": 0.626,
     "p95_ratio_live": 1.77,
-    # 간섭 제어 개입 효과: 유지율 0.477 → 0.743
-    "fb_retention_off": 0.477,
-    "fb_retention_on": 0.743,
-    # Colocation 이득 — 이전 측정 환경 값 (재측정 전)
-    "coloc_gain_2": (0.72, 1.09),
-    # 소형 요청 LSU 하한: 배율 1.35에서 30u 실패 추정, 45u 안전
-    "lsu_min_safe": 45,
-    "lsu_min_fail_est": 30,
+    # Feedback 개입 효과(할당 배율 1.35): 60 LSU 서비스(decode)가 실행 중일 때 178 LSU 배치가 추가된 경우의
+    #   서비스 속도 ÷ 단독 속도. (개입 없음, 개입 있음) — 메모리 대역폭 배치 · prefill 배치
+    "fb_membw": (0.06, 0.38),
+    "fb_prefill": (0.04, 0.45),
+    # 소형 요청의 LSU 하한은 모델마다 다르므로 고정값을 두지 않음
+    #   (최소 LSU = ceil(모델 VRAM MB ÷ mb_per_lsu) 로 요청자가 계산함)
 }
 
 # 조절 축 → 적용 등급
 AXES = {
     "time_share":  ("즉시",   "/feeder/ratios — 임대 기반"),
-    "priority":    ("즉시",   "HTTP /priority — 시간 게이트 미연계(C-3)"),
-    "feedback":    ("즉시",   "④ closed_loop 프로세스 기동·종료"),
-    "gate_layout": ("즉시",   "class 선언 → relaxedDecision 2초 폴링"),
+    # 우선순위는 시간 게이트와 연동됨
+    "priority":    ("즉시",   "annotation kraken.keti.re.kr/priority 또는 HTTP /priority — 급함은 크레딧이 "
+                              "떨어져도 충전 1주기(10 ms)분까지 빌려 지나간다"),
+    # Feedback 은 DaemonSet 의 사이드카이며, 개입 여부는 env KRAKEN_FEEDBACK 으로 정함(롤아웃 필요)
+    "feedback":    ("재기동", "feedback 사이드카 env KRAKEN_FEEDBACK(DS 롤아웃)"),
+    "gate_layout": ("즉시",   "class 선언 또는 분석기 관측 → 와이어러 쌍 판정, 2초 폴링"),
     "overcommit":  ("재기동", "카탈로그 + DS 재기동(143)"),
     "mps_space":   ("재기동", "스폰 시 고정 — 런타임 재설정 REJECT"),
     "redist":      ("재기동", "KRAKEN_REDIST env, 모듈 로드 시 1회 읽기"),
+    "time_wc":     ("재기동", "KRAKEN_TIME_WC env(plugin · controller 같은 값) — 파드 단위로는 BLESS_TIME_WC"),
     "placement":   ("외부",   "스케줄러 소관 — 우리가 적용할 수 없다"),
 }
 
@@ -209,16 +211,12 @@ def decide(st, goal):
             ev.append(("동종 조합",
                        "같은 성격끼리 묶여 있음 → 이종 조합으로 섞으면 이득 구간에 들어간다"))
             act.append(("이종 작업과 섞어 배치 권고", AXES["placement"]))
-        small = [s for s in st["slices"]
-                 if s["lsu_req"] and s["lsu_req"] < TH["lsu_min_safe"]]
-        if small:
-            ev.append(("소형 요청 존재",
-                       "요청 %s LSU — 배율 %.2f에서 %du 미만은 메모리 몫 부족으로 "
-                       "적재 실패 위험(30u 실패 실측, 45u 안전)"
-                       % ([s["lsu_req"] for s in small], st["overcommit_factor"],
-                          TH["lsu_min_safe"])))
-            act.append(("소형 요청의 LSU 하한을 %du로 안내" % TH["lsu_min_safe"],
-                        AXES["placement"]))
+        # 소형 요청의 하한은 모델 VRAM 에 따라 달라지고 Agent 는 이를 관측할 수 없으므로 산식만 안내함
+        if st.get("mb_per_lsu"):
+            ev.append(("메모리 몫 산식",
+                       "파드 메모리 몫 = 요청 LSU × %.1f MB. 최소 LSU = ceil(모델 VRAM MB ÷ %.1f) "
+                       "(규격 v3 — 모델 VRAM 은 실행 중 최대 할당량)"
+                       % (st["mb_per_lsu"], st["mb_per_lsu"])))
         return "placement", ev, act
 
     if zone is not None and zone >= 2:
@@ -238,10 +236,11 @@ def decide(st, goal):
             ev.append(("지켜줄 작업 선언 있음",
                        "class=memory 선언: %s"
                        % [t for t, c in st["declared"].items() if c == "memory"]))
-            ev.append(("④ 개입 효과 실측",
-                       "유지율 %.3f → %.3f (92, Σ149 중량 victim)"
-                       % (TH["fb_retention_off"], TH["fb_retention_on"])))
-            act.append(("④ Feedback 가동 — 지켜줄 작업의 지연을 보고 aggressor를 조인다",
+            ev.append(("Feedback 개입 효과 실측",
+                       "무거운 배치(178 LSU)가 들어왔을 때 서비스 속도(단독 대비) %.0f~%.0f %% → %.0f~%.0f %%, "
+                       "배치 처리량 약 −30 %% (배율 1.35)"
+                       % (TH["fb_prefill"][0] * 100, TH["fb_membw"][0] * 100, TH["fb_membw"][1] * 100, TH["fb_prefill"][1] * 100)))
+            act.append(("④ Feedback 개입 — 지켜줄 작업의 지연이 기준의 1.7배를 2 s 넘게 넘으면 aggressor를 조인다",
                         AXES["feedback"]))
             act.append(("지켜줄 작업에 우선순위 상향", AXES["priority"]))
             if hetero:
@@ -254,15 +253,32 @@ def decide(st, goal):
         return "contract", ev, act
 
     if goal == "throughput":
+        sw = st.get("switches") or {}
+        on = [n for n, k in (("유휴 편승", "time_wc"), ("유휴 재분배", "redist")) if sw.get(k)]
+        off = [(n, k) for n, k in (("유휴 편승", "time_wc"), ("유휴 재분배", "redist")) if sw.get(k) is False]
+        for n, k in off:
+            act.append(("%s 켜기 — 게이트 때문에 노는 GPU 시간을 되찾는다" % n, AXES[k]))
         if hetero:
-            ev.append(("이종 조합 성립",
-                       "연산·대역폭이 함께 있음 — 게이트 완화 구간 "
-                       "(2개 조합 %.2f→%.2f, · 구 하네스)"
-                       % TH["coloc_gain_2"]))
-            act.append(("게이트 완화 유지 — relaxedDecision이 memory 쪽을 푼다(자동)",
-                        AXES["gate_layout"]))
-            act.append(("④ Feedback 끔 — 총량 목표에서는 개입이 총처리를 깎는다",
-                        AXES["feedback"]))
+            src = "분석기 관측 %s" % st["observed"] if st.get("observed") else "선언"
+            # 수치 = prefill + decode(89 + 89 LSU)의 단독 대비 처리량 합
+            if st["victim_declared"]:
+                ev.append(("이종 조합 성립 · 지켜줄 작업 선언 있음",
+                           "연산 · 메모리 집약이 함께 있음(%s) — memory 로 선언한 작업의 게이트가 풀려 그 작업이 "
+                           "우선이다(단독 대비 79 %%, 상대 31 %%, 합 1.10)" % src))
+                if sw.get("time_wc"):
+                    act.append(("총량이 더 중요하면 memory 선언을 뺀다 — 유휴 편승에 맡기면 합 1.23, 둘 다 계약 이상",
+                                AXES["gate_layout"]))
+            elif sw.get("time_wc"):
+                ev.append(("이종 조합 성립",
+                           "연산 · 메모리 집약이 함께 있음(%s) — 게이트를 건 채 유휴 편승으로 함께 돈다(합 0.76 → 1.23)" % src))
+                act.append(("이 조합 유지", AXES["gate_layout"]))
+            else:
+                ev.append(("이종 조합 성립",
+                           "연산 · 메모리 집약이 함께 있음(%s) — memory 쪽 게이트가 자동으로 풀린다(합 0.76 → 1.14)" % src))
+                act.append(("이 조합 유지 — 게이트 완화는 와이어러가 자동으로 한다", AXES["gate_layout"]))
+            return "throughput", ev, act
+        if off:
+            ev.append(("상시 기능 꺼짐", "%s 이(가) 꺼져 있다" % " · ".join(n for n, _ in off)))
             return "throughput", ev, act
         if zone is not None and zone >= 2:
             ev.append(("동종 + 경합 구간",
@@ -272,10 +288,10 @@ def decide(st, goal):
                           TH["p95_ratio_live"])))
             return "contract", ev, act
         ev.append(("동종 조합·경합 전 구간",
-                   "총 할당률 %.3f (구역 %s) — 완화할 이종 근거가 없다. "
-                   "총량 우선의 유일한 런타임 수단이 게이트 완화인데 그것은 "
-                   "이종 선언에서만 성립한다(relaxedDecision)"
-                   % (ar, "없음" if zone is None else int(zone))))
+                   "총 할당률 %.3f (구역 %s) — 같은 성격끼리라 게이트를 풀 근거는 없다. "
+                   "%s" % (ar, "없음" if zone is None else int(zone),
+                           ("노는 GPU 시간은 %s 이(가) 이미 메우고 있다 — 더 할 조절이 없다" % " · ".join(on))
+                           if on else "상시 기능의 상태를 읽지 못했다")))
         return "contract", ev, act
 
     if goal == "fair":
