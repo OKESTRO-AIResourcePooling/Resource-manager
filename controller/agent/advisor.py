@@ -410,11 +410,32 @@ def main():
     ap.add_argument("--cores", default="40-47",
                     help="taskset 코어 고정 범위 — 워크로드 발사율 보호")
     ap.add_argument("--log", default="")
+    # ── 상주(사이드카) 운용 옵션 ────────────────────────────────────────
+    #   (ㄱ) --latest    최근 권고를 파일로 제공함(컨트롤러 GET /agent/advice)
+    #   (ㄴ) --goal-file 재시작 없이 목표를 변경함
+    #   (ㄷ) --on-change 판정이 바뀔 때만 이력에 기록함. 그 밖의 주기는 표준 출력에 하트비트 한 줄만 출력함
+    ap.add_argument("--latest", default="",
+                    help="최근 권고 1건을 이 파일에 원자적으로 쓴다(매 주기 갱신)")
     ap.add_argument("--goal-file", default="",
                     help="있으면 매 주기 이 파일의 목표(한 단어)를 읽는다")
+    ap.add_argument("--on-change", action="store_true",
+                    help="판정이 바뀔 때만 이력(--log)에 적는다. 그 밖의 주기는 하트비트 한 줄")
+    ap.add_argument("--emit-events", action="store_true",
+                    help="판정이 바뀌면 K8s Event(AgentAdvice)를 컨트롤러 경유로 낸다")
     a = ap.parse_args()
 
-    lg = open(a.log, "a") if a.log else None
+    lgf = [open(a.log, "a") if a.log else None]
+
+    def put(rec):
+        """이력 한 줄 기록. 16 MB 를 넘으면 .1 로 넘기고 새로 생성함."""
+        f = lgf[0]
+        f.write(json.dumps(rec, ensure_ascii=False) + "\n")
+        f.flush()
+        if f.tell() > 16 * 1024 * 1024:
+            f.close()
+            os.replace(a.log, a.log + ".1")
+            lgf[0] = open(a.log, "a")
+
     goals = ("throughput", "latency", "fair", "placement")
     warned_goal = [None]
 
@@ -433,26 +454,77 @@ def main():
                   % (a.goal_file, g, "|".join(goals), a.goal), flush=True)
         return a.goal
 
+    def write_latest(obj):
+        if not a.latest:
+            return
+        tmp = a.latest + ".tmp"
+        try:
+            with open(tmp, "w") as f:
+                json.dump(obj, f, ensure_ascii=False)
+            os.replace(tmp, a.latest)     # 원자적 교체 — 읽는 쪽이 불완전한 파일을 보지 않게 함
+        except OSError as e:
+            print("[agent][경고] 최근 권고 파일 기록 실패 %s: %r" % (a.latest, e), flush=True)
+
+    def signature(rec):
+        """판정 변화의 기준 = 목표 · 전략 · 근거 종류 · 조치 · 대상 구성."""
+        st = rec["state"]
+        return (rec["goal"], rec["strategy"],
+                tuple(e["key"] for e in rec["evidence"]),
+                tuple(x["what"] for x in rec["actions"]),
+                st["n_slices"], tuple(sorted(st["declared"].items())),
+                st["interference_zone"])
 
     def emit(rec):
         print(rec["text"], flush=True)
-        if lg:                            # 판정 이력 — 권고 시점 · 내용 · 근거
-            lg.write(json.dumps(rec, ensure_ascii=False) + "\n")
-            lg.flush()
+        if lgf[0]:                            # 판정 이력 — 권고 시점 · 내용 · 근거
+            put(rec)
 
+    def emit_event(rec):
+        body = {"reason_kind": "AgentAdvice", "tenant": "agent",
+                "detail": "goal=%s strategy=%s slices=%d actions=%s"
+                          % (rec["goal"], rec["strategy"], rec["state"]["n_slices"],
+                             "; ".join(x["what"] for x in rec["actions"])[:160] or "없음")}
+        try:
+            req = urllib.request.Request(
+                CTRL + "/feeder/mode_event", json.dumps(body).encode(),
+                {"Content-Type": "application/json"})
+            with urllib.request.urlopen(req, timeout=5) as r:
+                out = json.loads(r.read().decode() or "{}")
+            if not out.get("ok"):
+                raise RuntimeError(out.get("error", "응답 ok=false"))
+        except Exception as e:            # 발행에 실패해도 권고는 유지하고 경고를 남김
+            print("[agent][경고] AgentAdvice 이벤트 발행 실패: %r (권고는 기록됨)" % (e,), flush=True)
+
+    last_sig, since = None, time.time()
     while True:
         goal = cur_goal()
         try:
-            emit(advise(goal, a.llm, a.model, a.threads, a.cores))
+            rec = advise(goal, a.llm, a.model, a.threads, a.cores)
+            sig = signature(rec)
+            changed = sig != last_sig
+            if changed:
+                since = rec["ts"]
+            rec["unchanged_since"] = round(since, 3)
+            write_latest(rec)
+            if changed or not a.on_change:
+                emit(rec)
+                if changed and a.emit_events:
+                    emit_event(rec)
+            else:
+                print("[agent] %.0f 목표=%s 전략=%s 슬라이스=%d — 판정 변화 없음(%.0f s 째)"
+                      % (rec["ts"], goal, rec["strategy"], rec["state"]["n_slices"],
+                         rec["ts"] - since), flush=True)
+            last_sig = sig
         except ObserveError as e:
             # 수집 실패 시 권고를 중단함 (이전 상태로 권고하지 않음)
             msg = "[권고 중단] 관측 수집 실패: %s — 판정하지 않는다(옛 상태로 권고 금지)" % e
             print(msg, flush=True)
-            if lg:
-                lg.write(json.dumps({"ts": round(time.time(), 3),
-                                     "error": str(e), "halted": True},
-                                    ensure_ascii=False) + "\n")
-                lg.flush()
+            halted = {"ts": round(time.time(), 3), "goal": goal,
+                      "error": str(e), "halted": True}
+            write_latest(halted)          # 이전 권고가 최근 권고로 남지 않도록 덮어씀
+            if lgf[0] and (last_sig != "halted" or not a.on_change):
+                put(halted)
+            last_sig = "halted"
             if not a.watch:
                 return 2
         if not a.watch:

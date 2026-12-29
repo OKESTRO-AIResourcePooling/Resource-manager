@@ -106,6 +106,10 @@ class Handler(BaseHTTPRequestHandler):
         elif self.path.split("?")[0].rstrip("/") == "/metrics":
             # Prometheus 지표 — /capacity 와 같은 소스 사용
             self._send_text(_metrics_response())
+        elif self.path.split("?")[0].rstrip("/") == "/agent/advice":
+            # 상주 Agent 의 최근 권고. Agent 는 같은 파드의 사이드카이며
+            #   /var/lib/kraken(공유 hostPath)에 매 주기 한 건을 원자적으로 기록함
+            self._send_json(*_agent_advice())
         else:
             self._send_json({"error": "not found"}, 404)
 
@@ -426,6 +430,27 @@ def _remote_pools():
                   f"kraken_remote_* 계열은 내보내지 않는다(0 아님, 부재). "
                   f"RBAC(remotepools get/list)·CRD 존재를 확인하라.", flush=True)
         return None
+
+
+AGENT_LATEST = os.environ.get("KRAKEN_AGENT_LATEST", "/var/lib/kraken/advisor_latest.json")
+AGENT_POLL_S = float(os.environ.get("KRAKEN_AGENT_POLL_S", "15"))
+
+
+def _agent_advice():
+    """(본문, HTTP 상태). 권고가 없거나 유효 시간이 지났으면 그 사실을 응답함 —
+    Agent 가 종료된 뒤 이전 권고가 계속 제공되는 것을 방지함. 유효 시간 = 판정 주기 × 3."""
+    try:
+        rec = json.load(open(AGENT_LATEST))
+    except FileNotFoundError:
+        return {"ok": False, "error": "권고 없음 — Agent 가 아직 한 번도 판정하지 않았다",
+                "path": AGENT_LATEST}, 404
+    except Exception as e:
+        return {"ok": False, "error": "권고 파일 읽기 실패: %r" % (e,)}, 500
+    age = round(time.time() - float(rec.get("ts", 0)), 1)
+    stale = age > AGENT_POLL_S * 3
+    out = {"ok": not stale and not rec.get("halted"), "age_s": age, "stale": stale,
+           "advice": rec}
+    return out, (503 if stale else 200)
 
 
 def _metrics_response():

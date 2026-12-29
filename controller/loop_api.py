@@ -193,9 +193,10 @@ def handle_post(h, path, body):
             #   발행 실패는 제어를 막지 않으며, 실패 사유를 응답에 포함함
             # reason 은 화이트리스트로 제한함 (SliceCreated / SliceDestroyed 포함, 임의 reason 주입 방지)
             from scanner.mode_event import emit as _emit_mode
-            # 간섭 제어의 이벤트도 이 경로로 발행함 (발행 경로 일원화)
+            # 이벤트 발행 경로를 이 엔드포인트로 일원화함.
+            # AgentAdvice — 상주 Agent 의 판정이 바뀔 때 발행함(Node 대상)
             _ALLOWED = ("ControlModeSwitched", "SliceCreated", "SliceDestroyed",
-                        "InterferenceDetected", "SpaceControlApplied")
+                        "InterferenceDetected", "SpaceControlApplied", "AgentAdvice")
             _reason = body.get("reason_kind", "ControlModeSwitched")
             if _reason not in _ALLOWED:
                 h._send_json({"ok": False,
@@ -204,8 +205,11 @@ def handle_post(h, path, body):
             _t = body.get("tenant", "")
             _pod = body.get("pod", "")
             _pod_ns = body.get("pod_ns", "")
-            if _reason in ("ControlModeSwitched", "InterferenceDetected",
-                           "SpaceControlApplied"):
+            if _reason == "AgentAdvice":
+                _msg = str(body.get("detail", ""))[:400]
+                _name = ""            # 판정 변화는 반복 이벤트이므로 generateName 사용
+            elif _reason in ("ControlModeSwitched", "InterferenceDetected",
+                             "SpaceControlApplied"):
                 _msg = (f"tenant={_t} mode={body.get('mode','')} "
                         f"reason={body.get('reason','')} class={body.get('class','')}")
                 _name = ""            # 전환은 반복 발생 — generateName 사용
