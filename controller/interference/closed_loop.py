@@ -244,7 +244,8 @@ def main():
                     help="몫 재설정 임대 수명(s). 갱신이 끊기면 "
                          "feeder 가 계약값으로 되돌린다. 기본값은 --stale 과 같다 — "
                          "'3초 넘게 소식이 없으면 믿지 않는다'를 양쪽이 같은 값으로 쓴다.")
-    ap.add_argument("--safe-level", type=int, default=1)        # 관측 부재 시 보수 단계
+    ap.add_argument("--safe-level", type=int, default=0,        # 보호 대상의 신호가 없을 때의 단계
+                    help="0(기본) = 개입을 거두고 계약 그대로. 1 = 이전 동작(배치를 한 칸 줄여 둔다 — 재현용)")
     ap.add_argument("--log", default=os.environ.get("KRAKEN_LOOP_LOG", "/tmp/kraken_closed_loop.log"))
     ap.add_argument("--tag", default="")
     ap.add_argument("--emit-events", action="store_true")
@@ -608,12 +609,16 @@ def main():
             if newly and level == 0:
                 log(f"{now:.2f}", "-", "-", 0, steps[0], transitions, "WATCH", last_agg)
 
-            # 안전 기본값: victim 관측이 없거나 오래되면 보수 단계로 (WC 유지)
+            # 보호 대상의 신호가 없으면 개입을 해제함(기본 --safe-level 0 = 계약 그대로).
+            #   축소 근거가 없는 상태에서 배치 작업의 몫을 줄이지 않음
             if not vic or vic.get("p95_ms") is None:
                 if level != a.safe_level and (now - last_change) >= a.min_dwell:
                     old = level; level = a.safe_level; last_change = now; transitions += 1
-                    actuate(level, last_agg, f"safe-fallback(no-obs) {old}->{level}")
-                    log(f"{now:.2f}", "NA", "NA", level, steps[level], transitions, "SAFE_FALLBACK")
+                    above_since = None; below_since = None
+                    actuate(level, last_agg, f"no-victim-signal {old}->{level}")
+                    log(f"{now:.2f}", "NA", "NA", level, steps[level], transitions, "NO_VICTIM_SIGNAL")
+                elif level > 0:
+                    renew_lease(level, last_agg)
                 continue
 
             p95 = vic["p95_ms"]
@@ -737,9 +742,23 @@ def main():
 
             # 상위로 넘긴 뒤에는 시간 축을 변경하지 않음 (현 위치 고정)
             if handed_off[0]:
-                # 고정 상태에서도 임대 갱신은 계속함
-                #   (갱신이 없으면 기본 임대 만료 후 계약값으로 복귀해 고정이 풀림.
-                #    프로세스가 중단되면 만료 복귀 — 별도 예외 처리가 필요 없음)
+                # 보호 대상이 회복되면 동결도 해제함 — 회복 후에도 배치 작업이 축소된 상태로 남지 않게 함
+                if r < a.k_release:
+                    if below_since is None:
+                        below_since = now
+                    elif (now - below_since) >= a.release_hold:
+                        old = level; level = 0; last_change = now; transitions += 1
+                        below_since = None; above_since = None
+                        handed_off[0] = False; sym_locked[0] = None; sym_tried[0] = False
+                        sym_p95_at_try[0] = None; sym_promoted[0] = False
+                        actuate(0, last_agg, f"unfreeze r={r:.2f} {old}->0")
+                        log(f"{now:.2f}", f"{p95:.1f}", f"{r:.2f}", level, steps[level], transitions, "UNFREEZE")
+                        continue
+                else:
+                    below_since = None
+                # 동결 중에도 임대를 계속 갱신함. 갱신이 없으면 임대 만료(기본 3초) 후
+                #   feeder 가 계약값으로 되돌려 동결이 해제됨. 이 프로세스가 종료되면
+                #   임대가 만료되어 계약값으로 복귀함
                 renew_lease(level, last_agg)
                 log(f"{now:.2f}", f"{p95:.1f}", f"{r:.2f}", level, steps[level],
                     transitions, "FROZEN(handed-off)",
@@ -795,6 +814,9 @@ def main():
                     old = level; level -= 1; last_change = now; below_since = now; transitions += 1
                     actuate(level, last_agg, f"release r={r:.2f} {old}->{level}")
                     act = "LOOSEN"
+                    if level == 0:            # 개입 1회 종료 — 다음 개입에서 대칭 여부를 새로 판정함
+                        sym_locked[0] = None; sym_tried[0] = False
+                        sym_p95_at_try[0] = None; sym_promoted[0] = False
                     if a.emit_events:
                         emit_event("ControlModeSwitched", f"level {old}->{level} ratio={steps[level]}")
             else:
